@@ -3,6 +3,8 @@ local Helpers = {
 	GITHUB_API = "https://api.github.com/",
 	GITHUB_DL = "https://github.com/",
 }
+
+local hl = vim.hl or vim.highlight
 local unpack = table.unpack or unpack  ---@diagnostic disable-line: deprecated
 local jit_comp = jit  ---@diagnostic disable-line: undefined-global
 
@@ -1797,7 +1799,7 @@ function Options.setup()
 	vim.opt.listchars = { tab = "»-", trail = "·", extends = "›", precedes = "‹" }
 
 	-- Colorscheme settings
-	vim.highlight.priorities.semantic_tokens = 0
+	hl.priorities.semantic_tokens = 0
 end
 Options.setup()
 -- @#
@@ -2103,6 +2105,7 @@ function MidnightNexus.color_scheme()
 	MidnightNexus.highlight(0, "netrwSymLink", { fg = MidnightNexus.colors.magenta, italic = true })
 	MidnightNexus.highlight(0, "netrwClassify", { fg = MidnightNexus.colors.grey })
 end
+MidnightNexus.color_scheme()
 -- @#
 
 
@@ -7497,6 +7500,7 @@ function CursorAnimate.setup()
 		end
 	})
 end
+-- CursorAnimate.setup()
 -- @#
 
 -- Search highlight
@@ -7559,7 +7563,3 @@ vim.keymap.set("x", "<leader>[", visual_wrap("[", "]"), Helpers.get_keymap_set_o
 vim.keymap.set("n", "<Leader>]", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in square brackets"))
 vim.keymap.set("x", "<leader>]", visual_wrap("[", "]"), Helpers.get_keymap_set_opts("Wrap visual selection in square brackets", { expr = true }))
 -- @#
-
-
--- Always keep at the bottom
-MidnightNexus.color_scheme()
