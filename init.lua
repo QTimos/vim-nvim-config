@@ -6243,7 +6243,7 @@ local function install_from_github_release(spec, bin_dir, p, done)
 		local archive_path = Helpers.join_path(stage_dir, asset.name)
 		local extract_dir = Helpers.join_path(stage_dir, "out")
 		local dist_dir = Helpers.join_path(bin_dir, spec.dist_name)
-		local final_bin = Helpers.join_path(dist_dir, Helpers.unpack(spec.rel_bin))
+		local final_bin = Helpers.join_path(dist_dir, unpack(spec.rel_bin))
 		local function fail(msg)
 			Helpers.rm_rf(stage_dir)
 			done(false, msg)
@@ -6600,6 +6600,9 @@ function Lsp.build_servers_table()
 			root_markers = { ".luarc.json", ".luarc.jsonc", ".git" },
 			settings = {
 				Lua = {
+					workspace = {
+						ignoreDir = { "bin" },
+					},
 					diagnostics = {
 						globals = { "vim" },
 					},
