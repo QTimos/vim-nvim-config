@@ -68,10 +68,10 @@ function Helpers.get_os()
 	local norm_arch = raw_arch:lower()
 	local exact_os = {
 		windows = "Windows", windows_nt = "Windows", win32 = "Windows", win64 = "Windows",
-		linux   = "Linux",
-		darwin  = "Mac", mac = "Mac", macos = "Mac", osx = "Mac",
+		linux = "Linux",
+		darwin = "Mac", mac = "Mac", macos = "Mac", osx = "Mac",
 		freebsd = "BSD", openbsd = "BSD", netbsd = "BSD",
-		sunos   = "Solaris",
+		sunos = "Solaris",
 	}
 	local exact_arch = {
 		x86_64 = "x86_64", ["x86-64"] = "x86_64", amd64 = "x86_64", x64 = "x86_64",
@@ -86,10 +86,10 @@ function Helpers.get_os()
 	if not os_name and norm_os ~= "" then
 		local os_patterns = {
 			{ pat = "^windows", val = "Windows" },
-			{ pat = "^mingw",   val = "Windows" },
-			{ pat = "^cygwin",  val = "Windows" },
-			{ pat = "^msys",    val = "Windows" },
-			{ pat = "bsd$",     val = "BSD" },
+			{ pat = "^mingw", val = "Windows" },
+			{ pat = "^cygwin", val = "Windows" },
+			{ pat = "^msys", val = "Windows" },
+			{ pat = "bsd$", val = "BSD" },
 		}
 		for _, rule in ipairs(os_patterns) do
 			if norm_os:match(rule.pat) then
@@ -101,11 +101,11 @@ function Helpers.get_os()
 	if not arch_name and norm_arch ~= "" then
 		local arch_patterns = {
 			{ pat = "^aarch64", val = "arm64" },
-			{ pat = "^arm64",   val = "arm64" },
-			{ pat = "^armv",    val = "arm" },
-			{ pat = "^ppc64",   val = "ppc64" },
-			{ pat = "power",    val = "powerpc" },
-			{ pat = "^mips",    val = "mips" },
+			{ pat = "^arm64", val = "arm64" },
+			{ pat = "^armv", val = "arm" },
+			{ pat = "^ppc64", val = "ppc64" },
+			{ pat = "power", val = "powerpc" },
+			{ pat = "^mips", val = "mips" },
 		}
 		for _, rule in ipairs(arch_patterns) do
 			if norm_arch:match(rule.pat) then
@@ -142,12 +142,12 @@ function Helpers.get_os()
 		end
 	end
 	Helpers._os_cache = {
-		os        = os_name,
-		arch      = arch_name,
+		os = os_name,
+		arch = arch_name,
 		host_arch = host_arch,
-		is_wsl    = is_wsl,
-		ptr_bits  = ptr_bits,
-		endian    = endian,
+		is_wsl = is_wsl,
+		ptr_bits = ptr_bits,
+		endian = endian,
 	}
 	return Helpers._os_cache.os, Helpers._os_cache.arch, Helpers._os_cache
 end
@@ -290,7 +290,7 @@ function Helpers.with_job_progress(title, start_fn)
 			timer:close()
 		end
 		if clear_echo then
-			vim.api.nvim_echo({ { "", "None" } }, false, {})
+			vim.api.nvim_echo({ { "", "None" } }, false, {}) ---@diagnostic disable-line: redundant-parameter
 		end
 	end
 	local function render()
@@ -303,7 +303,7 @@ function Helpers.with_job_progress(title, start_fn)
 		if #msg > max_cols then
 			msg = msg:sub(1, max_cols)
 		end
-		vim.api.nvim_echo({ { msg, "None" } }, false, {})
+		vim.api.nvim_echo({ { msg, "None" } }, false, {}) ---@diagnostic disable-line: redundant-parameter
 		pos = pos + dir
 		if pos + bar_len >= width or pos <= 0 then
 			dir = -dir
@@ -1563,6 +1563,163 @@ function Helpers.github_find_asset(opts, cb)
 	end
 	next_source()
 end
+local function linux_pkg_prefix()
+	if Helpers.exists("/etc/alpine-release") then
+		return "apk add"
+	elseif Helpers.exists("/etc/arch-release") then
+		return "sudo pacman -S --noconfirm"
+	elseif Helpers.exists("/etc/debian_version") then
+		return "sudo apt update && sudo apt install -y"
+	elseif Helpers.exists("/etc/fedora-release") or Helpers.exists("/etc/redhat-release") then
+		return "sudo dnf install -y"
+	elseif Helpers.exists("/etc/SuSE-release") or Helpers.exists("/etc/os-release") then
+		local f = io.open("/etc/os-release", "r")
+		if f then
+			local content = f:read("*a") or ""
+			f:close()
+			local lower = content:lower()
+			if lower:find("alpine", 1, true) then return "apk add" end
+			if lower:find("arch", 1, true) or lower:find("manjaro", 1, true) then return "sudo pacman -S --noconfirm" end
+			if lower:find("debian", 1, true) or lower:find("ubuntu", 1, true) then return "sudo apt update && sudo apt install -y" end
+			if lower:find("fedora", 1, true) or lower:find("rhel", 1, true) or lower:find("rocky", 1, true) or lower:find("alma", 1, true) then
+				return "sudo dnf install -y"
+			end
+			if lower:find("opensuse", 1, true) or lower:find("sles", 1, true) then return "sudo zypper install -y" end
+			if lower:find("void", 1, true) then return "sudo xbps-install -Sy" end
+		end
+	end
+	return nil
+end
+local function bsd_pkg_cmd(plat, freebsd_pkg, openbsd_pkg, netbsd_pkg)
+	if plat.bsd == "openbsd" then
+		return "doas pkg_add " .. openbsd_pkg
+	elseif plat.bsd == "netbsd" then
+		return "pkgin -y install " .. netbsd_pkg
+	end
+	return "pkg install -y " .. freebsd_pkg
+end
+function Helpers.manual_install_guide(tool, plat)
+	local p = plat or Helpers.get_platform()
+	local prefix = p.is_linux and linux_pkg_prefix() or nil
+	if tool == "ctags" then
+		if p.is_win then
+			return "Install Universal Ctags on Windows via `winget install UniversalCtags.UniversalCtags`, `scoop install universal-ctags`, or `choco install universal-ctags`."
+		elseif p.is_mac then
+			return "Install Universal Ctags on macOS via `brew install universal-ctags`."
+		elseif p.is_bsd then
+			return "Install Universal Ctags on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "universal-ctags", "ctags", "universal-ctags") .. "`."
+		elseif p.is_linux then
+			if prefix then
+				local pkg = prefix:find("pacman", 1, true) and "ctags" or "universal-ctags"
+				return "Install Universal Ctags on Linux via `" .. prefix .. " " .. pkg .. "`."
+			end
+			return "Install Universal Ctags via your Linux distribution's package manager (package `universal-ctags` or `ctags`)."
+		end
+		return "Install Universal Ctags for " .. tostring(p.os) .. "/" .. tostring(p.arch or p.raw_arch) .. " using your system package manager or build from source."
+	end
+	if tool == "imagemagick" then
+		if p.is_win then
+			return "Install ImageMagick on Windows via `winget install ImageMagick.ImageMagick`, `scoop install imagemagick`, or `choco install imagemagick`."
+		elseif p.is_mac then
+			return "Install ImageMagick on macOS via `brew install imagemagick`."
+		elseif p.is_bsd then
+			return "Install ImageMagick on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "ImageMagick7", "ImageMagick", "ImageMagick") .. "`."
+		elseif p.is_linux then
+			if prefix then
+				return "Install ImageMagick on Linux via `" .. prefix .. " imagemagick`."
+			end
+			return "Install ImageMagick via your Linux distribution's package manager (package `imagemagick`)."
+		end
+		return "Install ImageMagick for " .. tostring(p.os) .. "/" .. tostring(p.arch or p.raw_arch) .. " using your system package manager."
+	end
+	if tool == "rust-analyzer" then
+		if p.is_bsd then
+			return "Install `rust-analyzer` on " .. (p.bsd or "BSD") .. " via `rustup component add rust-analyzer` or `" .. bsd_pkg_cmd(p, "rust-analyzer", "rust-analyzer", "rust-analyzer") .. "`."
+		elseif p.is_win then
+			return "Install `rust-analyzer` on Windows via `rustup component add rust-analyzer`, `winget install Rustlang.RustAnalyzer`, or `scoop install rust-analyzer`."
+		elseif p.is_mac then
+			return "Install `rust-analyzer` on macOS via `rustup component add rust-analyzer` or `brew install rust-analyzer`."
+		elseif p.is_linux then
+			local base = prefix and (" via `" .. prefix .. " rust-analyzer` or") or " via"
+			return "Install `rust-analyzer` on Linux" .. base .. " `rustup component add rust-analyzer`."
+		end
+		return "Install `rust-analyzer` via `rustup component add rust-analyzer` or build from source."
+	end
+	if tool == "clangd" then
+		if p.is_win then
+			return "Install `clangd` on Windows via `winget install LLVM.LLVM`, `scoop install llvm`, or `choco install llvm`."
+		elseif p.is_mac then
+			return "Install `clangd` on macOS via `brew install llvm` (or Xcode Command Line Tools)."
+		elseif p.is_bsd then
+			return "Install `clangd` on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "llvm", "llvm", "clang") .. "`."
+		elseif p.is_linux then
+			if prefix then
+				local pkg = prefix:find("apt", 1, true) and "clangd" or "clang"
+				return "Install `clangd` on Linux via `" .. prefix .. " " .. pkg .. "`."
+			end
+			return "Install `clangd` via your Linux distribution's package manager (`clangd` or `llvm`/`clang`)."
+		end
+		return "Install `clangd` using your system package manager or LLVM release binaries."
+	end
+	if tool == "lua-language-server" or tool == "lua_ls" then
+		if p.is_win then
+			return "Install `lua-language-server` on Windows via `winget install LuaLS.lua-language-server`, `scoop install lua-language-server`, or `choco install lua-language-server`."
+		elseif p.is_mac then
+			return "Install `lua-language-server` on macOS via `brew install lua-language-server`."
+		elseif p.is_bsd then
+			return "Install `lua-language-server` on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "lua-language-server", "lua-language-server", "lua-language-server") .. "`."
+		elseif p.is_linux then
+			if prefix then
+				return "Install `lua-language-server` on Linux via `" .. prefix .. " lua-language-server`."
+			end
+			return "Install `lua-language-server` via your Linux package manager or from LuaLS releases on GitHub."
+		end
+		return "Install `lua-language-server` via your package manager or LuaLS GitHub releases."
+	end
+	if tool == "gopls" then
+		if p.is_win then
+			return "Install Go (`winget install GoLang.Go` or `scoop install go`), then run `go install golang.org/x/tools/gopls@latest`."
+		elseif p.is_mac then
+			return "Install `gopls` on macOS via `brew install gopls` (or install Go with `brew install go` and run `go install golang.org/x/tools/gopls@latest`)."
+		elseif p.is_bsd then
+			return "Install Go on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "go", "go", "go") .. "` and run `go install golang.org/x/tools/gopls@latest`."
+		elseif p.is_linux then
+			local base = prefix and ("Install Go via `" .. prefix .. " golang` (or `go`), then run ") or "Install Go, then run "
+			return base .. "`go install golang.org/x/tools/gopls@latest`."
+		end
+		return "Install Go and run `go install golang.org/x/tools/gopls@latest`."
+	end
+	if tool == "pyright" then
+		if p.is_win then
+			return "Install Node.js (`winget install OpenJS.NodeJS.LTS` or `scoop install nodejs-lts`), then run `npm install -g pyright` (or `pip install pyright`)."
+		elseif p.is_mac then
+			return "Install `pyright` on macOS via `brew install pyright` (or install Node.js and run `npm install -g pyright`)."
+		elseif p.is_bsd then
+			return "Install Node.js on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "node", "node", "nodejs") .. "` and run `npm install -g pyright`."
+		elseif p.is_linux then
+			local base = prefix and ("Install Node.js/npm via `" .. prefix .. " nodejs npm` (or `nodejs`), then run ") or "Install Node.js/npm, then run "
+			return base .. "`npm install -g pyright` (or `pip install pyright`)."
+		end
+		return "Install Node.js/npm and run `npm install -g pyright`."
+	end
+	if tool == "tree-sitter" or tool == "c_compiler" then
+		if p.is_win then
+			return "Install a C compiler on Windows via `winget install LLVM.LLVM` (or `winget install BrechtSanders.WinLibs.POSIX.UCRT` / Visual Studio Build Tools) so tree-sitter grammars can compile."
+		elseif p.is_mac then
+			return "Install Xcode Command Line Tools (`xcode-select --install`) or `brew install llvm` so tree-sitter grammars can compile."
+		elseif p.is_bsd then
+			return "Install a C compiler on " .. (p.bsd or "BSD") .. " via `" .. bsd_pkg_cmd(p, "gcc", "gcc", "gcc") .. "`."
+		elseif p.is_linux then
+			if prefix then
+				local pkg = prefix:find("apt", 1, true) and "build-essential" or "gcc"
+				return "Install a C compiler on Linux via `" .. prefix .. " " .. pkg .. "` so tree-sitter grammars can compile."
+			end
+			return "Install a C compiler (`gcc` or `clang`) via your Linux distribution's package manager."
+		end
+		return "Install a C compiler (`gcc` or `clang`) for " .. tostring(p.os) .. "/" .. tostring(p.arch or p.raw_arch) .. "."
+	end
+	return "Install `" .. tostring(tool) .. "` using your system package manager for " .. tostring(p.os) .. "/" .. tostring(p.arch or p.raw_arch) .. "."
+end
 _G.Helpers = Helpers
 -- @#
 
@@ -1574,21 +1731,21 @@ local is_mac   = (os_name == "Mac")
 local is_linux = (os_name == "Linux")
 local is_bsd   = (os_name == "BSD")
 local SYS = {
-	os        = os_name,
-	arch      = arch_name,
+	os = os_name,
+	arch = arch_name,
 	host_arch = os_info.host_arch,
-	ptr_bits  = os_info.ptr_bits,
-	endian    = os_info.endian,
-	is_win    = is_win,
-	is_mac    = is_mac,
-	is_linux  = is_linux,
-	is_bsd    = is_bsd,
-	is_wsl    = os_info.is_wsl,
-	is_unix   = (is_linux or is_mac or is_bsd),
-	exe_ext   = is_win and ".exe" or "",
-	lib_ext   = is_win and ".dll" or (is_mac and ".dylib" or ".so"),
-	path_sep  = is_win and ";" or ":",
-	dir_sep   = is_win and "\\" or "/",
+	ptr_bits = os_info.ptr_bits,
+	endian = os_info.endian,
+	is_win = is_win,
+	is_mac = is_mac,
+	is_linux = is_linux,
+	is_bsd = is_bsd,
+	is_wsl = os_info.is_wsl,
+	is_unix = (is_linux or is_mac or is_bsd),
+	exe_ext = is_win and ".exe" or "",
+	lib_ext = is_win and ".dll" or (is_mac and ".dylib" or ".so"),
+	path_sep = is_win and ";" or ":",
+	dir_sep = is_win and "\\" or "/",
 }
 _G.SYS = SYS
 -- @#
@@ -3246,7 +3403,8 @@ function FileTree.enter_directory_under_cursor()
 	stop_watchers()
 	local tree_win = vim.api.nvim_get_current_win()
 	vim.api.nvim_win_call(tree_win, function()
-		vim.fn["netrw#SetTreetop"](1, target)
+		vim.w.netrw_treetop = target
+		FileTree.refresh(target)
 	end)
 	sync_watchers(vim.api.nvim_win_get_buf(tree_win))
 end
@@ -4593,7 +4751,7 @@ vim.keymap.set("n", "<Leader>man", function() --KEYMAP: Open terminal with manpa
 				end)
 			else
 				vim.schedule(function()
-					vim.api.nvim_echo({{ "No manual entry for " .. cword, "ErrorMsg" }}, true, {})
+					vim.api.nvim_echo({{ "No manual entry for " .. cword, "ErrorMsg" }}, true, {}) ---@diagnostic disable-line: redundant-parameter
 				end)
 			end
 		end
@@ -4611,7 +4769,7 @@ vim.keymap.set("n", "<Leader>help", function() --KEYMAP: Open terminal with pydo
 				end)
 			else
 				vim.schedule(function()
-					vim.api.nvim_echo({{ "No Python help found for " .. cword, "ErrorMsg" }}, true, {})
+					vim.api.nvim_echo({{ "No Python help found for " .. cword, "ErrorMsg" }}, true, {}) ---@diagnostic disable-line: redundant-parameter
 				end)
 			end
 		end
@@ -4621,7 +4779,7 @@ end, Helpers.get_keymap_set_opts("Open terminal with pydocs for word under curso
 
 
 -- Tags
-local Tags = {
+local Ctags = {
 	hooks = { fetch = nil, allow_loopback_http = false },
 }
 
@@ -4633,7 +4791,7 @@ local CTAGS_UNIX_ARCH_SLUGS = {
 	ppc64le = { ppc64le = true },
 	riscv64 = { riscv64 = true },
 }
-function Tags.asset_ranker(p)
+function Ctags.asset_ranker(p)
 	if p.is_win then
 		local win_arch = (p.arch == "x86") and "x86" or "x64"
 		local arch_suffix = "-" .. win_arch
@@ -4706,10 +4864,10 @@ function Tags.asset_ranker(p)
 	end
 end
 local universal_cache = {}
-function Tags.reset_cache()
+function Ctags.reset_cache()
 	universal_cache = {}
 end
-function Tags.is_universal_ctags(path)
+function Ctags.is_universal_ctags(path)
 	if universal_cache[path] ~= nil then
 		return universal_cache[path]
 	end
@@ -4729,7 +4887,7 @@ local function managed_ctags_path()
 end
 local function find_system_ctags()
 	local managed = managed_ctags_path()
-	if Helpers.is_executable_file(managed) and Tags.is_universal_ctags(managed) then
+	if Helpers.is_executable_file(managed) and Ctags.is_universal_ctags(managed) then
 		return managed
 	end
 	local seen = {}
@@ -4739,7 +4897,7 @@ local function find_system_ctags()
 			return nil
 		end
 		seen[norm] = true
-		if Helpers.is_executable_file(norm) and Tags.is_universal_ctags(norm) then
+		if Helpers.is_executable_file(norm) and Ctags.is_universal_ctags(norm) then
 			return norm
 		end
 	end
@@ -4768,14 +4926,14 @@ end
 local function resolve_ctags_sync()
 	return find_system_ctags()
 end
-Tags.resolve_ctags_sync = resolve_ctags_sync
+Ctags.resolve_ctags_sync = resolve_ctags_sync
 local bootstrap_in_progress = false
 local bootstrap_waiters = {}
-function Tags._reset_state()
+function Ctags._reset_state()
 	bootstrap_in_progress = false
 	bootstrap_waiters = {}
 end
-function Tags.bootstrap_ctags(on_complete)
+function Ctags.bootstrap_ctags(on_complete)
 	local finish_cb = type(on_complete) == "function" and on_complete or function() end
 	local finished = false
 	local function finish(result)
@@ -4802,9 +4960,9 @@ function Tags.bootstrap_ctags(on_complete)
 	local EXTRACT_TIMEOUT_MS = 2 * 60 * 1000
 	local MIN_ARCHIVE_BYTES = 100 * 1024
 	local p = Helpers.get_platform()
-	local repos, rank_asset = Tags.asset_ranker(p)
+	local repos, rank_asset = Ctags.asset_ranker(p)
 	if not repos then
-		vim.notify(rank_asset --[[@as string]], vim.log.levels.ERROR)
+		vim.notify(tostring(rank_asset) .. "\n" .. Helpers.manual_install_guide("ctags", p), vim.log.levels.ERROR)
 		finish(nil)
 		return nil
 	end
@@ -4821,7 +4979,7 @@ function Tags.bootstrap_ctags(on_complete)
 			end
 			pcall(Helpers.rm_rf, stage_dir)
 			pcall(vim.uv.fs_unlink, new_bin)
-			pcall(done, msg, vim.log.levels.ERROR)
+			pcall(done, tostring(msg) .. "\n" .. Helpers.manual_install_guide("ctags", p), vim.log.levels.ERROR)
 			finish(nil)
 		end
 		local function step(fn)
@@ -4854,7 +5012,7 @@ function Tags.bootstrap_ctags(on_complete)
 				outpath = archive_path,
 				timeout = DOWNLOAD_TIMEOUT_MS,
 				min_size = MIN_ARCHIVE_BYTES,
-				allow_loopback_http = Tags.hooks.allow_loopback_http or nil,
+				allow_loopback_http = Ctags.hooks.allow_loopback_http or nil,
 			}, step(function(dl_err)
 				if dl_err then
 					fail("Failed to download " .. asset_name .. ": " .. tostring(dl_err))
@@ -4910,7 +5068,7 @@ function Tags.bootstrap_ctags(on_complete)
 							return
 						end
 						pcall(vim.uv.fs_unlink, old_bin)
-						Tags.reset_cache()
+						Ctags.reset_cache()
 						Helpers.ensure_on_path(bin_dir)
 						finish(final_bin)
 						pcall(done, "Universal Ctags installed to " .. final_bin, vim.log.levels.INFO)
@@ -4923,7 +5081,7 @@ function Tags.bootstrap_ctags(on_complete)
 			rank = rank_asset,
 			latest = false,
 			per_query = 4,
-			fetch = Tags.hooks.fetch,
+			fetch = Ctags.hooks.fetch,
 			not_found = "No prebuilt Universal Ctags asset found for this OS/arch.",
 		}, function(asset, err)
 			if not asset then
@@ -4939,14 +5097,14 @@ function Tags.bootstrap_ctags(on_complete)
 	return nil
 end
 ---@param on_ready fun(bin: string|nil)
-function Tags.ensure_ctags(on_ready)
+function Ctags.ensure_ctags(on_ready)
 	local cb = type(on_ready) == "function" and on_ready or function() end
 	local existing = resolve_ctags_sync()
 	if existing then
 		cb(existing)
 		return
 	end
-	Tags.bootstrap_ctags(function(bootstrapped_bin)
+	Ctags.bootstrap_ctags(function(bootstrapped_bin)
 		if bootstrapped_bin and Helpers.is_executable_file(bootstrapped_bin) then
 			cb(Helpers.norm_path(bootstrapped_bin))
 		else
@@ -4954,7 +5112,7 @@ function Tags.ensure_ctags(on_ready)
 		end
 	end)
 end
-function Tags.parse_include_dirs(text, exists)
+function Ctags.parse_include_dirs(text, exists)
 	exists = exists or Helpers.is_dir
 	local include_dirs, seen, in_includes = {}, {}, false
 	for _, line in ipairs(Helpers.split(text or "", "\n")) do
@@ -4975,7 +5133,7 @@ function Tags.parse_include_dirs(text, exists)
 	end
 	return include_dirs
 end
-function Tags.parse_msvc_include(value, exists)
+function Ctags.parse_msvc_include(value, exists)
 	exists = exists or Helpers.is_dir
 	local include_dirs, seen = {}, {}
 	for _, raw_dir in ipairs(Helpers.split(value or "", ";")) do
@@ -5028,20 +5186,26 @@ local function run_ctags_passes(ctags_bin, cwd, primary_args, append_args, done)
 		done(false, "Failed to spawn ctags: " .. tostring(err1))
 	end
 end
-function Tags.ctags()
+function Ctags.ctags()
 	local ctags = resolve_ctags_sync()
 	if not ctags then
-		vim.notify("Ctags not found; run :CtagsBootstrap or ensure Universal Ctags is on PATH.", vim.log.levels.WARN)
+		vim.notify(
+			"Ctags not found; run :CtagsBootstrap or install manually.\n" .. Helpers.manual_install_guide("ctags", Helpers.get_platform()),
+			vim.log.levels.WARN
+		)
 		return
 	end
 	local compiler_exe, compiler_name = Helpers.find_c_compiler()
 	if not compiler_exe then
-		vim.notify("No C compiler found to detect include paths.", vim.log.levels.ERROR)
+		vim.notify(
+			"No C compiler found to detect include paths.\n" .. Helpers.manual_install_guide("c_compiler", Helpers.get_platform()),
+			vim.log.levels.ERROR
+		)
 		return
 	end
 	local target_dir = get_target_dir()
 	local function build_tags(include_dirs)
-		Helpers.with_job_progress("Generating C Tags", function(done)
+		Helpers.with_job_progress("Generating C Ctags", function(done)
 			local primary = { "-R", "--languages=C", "--c-kinds=+p", target_dir }
 			local secondary = nil
 			if #include_dirs > 0 then
@@ -5058,22 +5222,25 @@ function Tags.ctags()
 		end)
 	end
 	if compiler_name == "cl" then
-		build_tags(Tags.parse_msvc_include(vim.env.INCLUDE))
+		build_tags(Ctags.parse_msvc_include(vim.env.INCLUDE))
 		return
 	end
 	local ok_spawn, spawn_err = pcall(vim.system, { compiler_exe, "-E", "-v", "-x", "c", "-" },
 		{ stdin = "", text = true, env = { LC_ALL = "C", LANG = "C" } },
 		vim.schedule_wrap(function(res)
-			build_tags(Tags.parse_include_dirs((res.stdout or "") .. "\n" .. (res.stderr or "")))
+			build_tags(Ctags.parse_include_dirs((res.stdout or "") .. "\n" .. (res.stderr or "")))
 		end))
 	if not ok_spawn then
 		vim.notify("Failed to run compiler probe: " .. tostring(spawn_err), vim.log.levels.ERROR)
 	end
 end
-function Tags.pytags()
+function Ctags.pytags()
 	local ctags = resolve_ctags_sync()
 	if not ctags then
-		vim.notify("Ctags not found; run :CtagsBootstrap or ensure Universal Ctags is on PATH.", vim.log.levels.WARN)
+		vim.notify(
+			"Ctags not found; run :CtagsBootstrap or install manually.\n" .. Helpers.manual_install_guide("ctags", Helpers.get_platform()),
+			vim.log.levels.WARN
+		)
 		return
 	end
 	local python = Helpers.find_python()
@@ -5104,7 +5271,7 @@ function Tags.pytags()
 				vim.notify("No Python library include paths found.", vim.log.levels.WARN)
 				return
 			end
-			Helpers.with_job_progress("Generating Python Tags", function(done)
+			Helpers.with_job_progress("Generating Python Ctags", function(done)
 				local primary = { "-R", "--languages=Python", "--python-kinds=+cfmi", target_dir }
 				local secondary = { "-R", "--languages=Python", "--python-kinds=+cfmi", "-a" }
 				vim.list_extend(secondary, include_dirs)
@@ -5122,20 +5289,20 @@ function Tags.pytags()
 		vim.notify("Failed to query Python sys.path: " .. tostring(spawn_err), vim.log.levels.ERROR)
 	end
 end
-function Tags.setup()
+function Ctags.setup()
 	local bin_dir = Helpers.get_bin_dir()
 	Helpers.ensure_on_path(bin_dir)
 	vim.api.nvim_create_user_command("CtagsBootstrap", function()
-		Tags.bootstrap_ctags()
+		Ctags.bootstrap_ctags()
 	end, {})
 	vim.api.nvim_create_user_command("Cctags", function()
-		Tags.ctags()
+		Ctags.ctags()
 	end, {})
 	vim.api.nvim_create_user_command("Pyctags", function()
-		Tags.pytags()
+		Ctags.pytags()
 	end, {})
 end
-Tags.setup()
+Ctags.setup()
 -- @#
 
 
@@ -5293,9 +5460,11 @@ function SyntaxHighlight.has_bundled_parser(lang)
 end
 function SyntaxHighlight.bootstrap_parser(spec_name, on_done)
 	local cb = type(on_done) == "function" and on_done or function() end
+	local p = Helpers.get_platform()
+	local guide = Helpers.manual_install_guide("tree-sitter", p)
 	local spec = TS_GRAMMAR_SPECS[spec_name]
 	if not spec then
-		cb(false, "Unsupported tree-sitter grammar: " .. tostring(spec_name)) ---@diagnostic disable-line: redundant-parameter
+		cb(false, "Unsupported tree-sitter grammar: " .. tostring(spec_name) .. "\n" .. guide) ---@diagnostic disable-line: redundant-parameter
 		return
 	end
 	if ts_building[spec_name] then
@@ -5310,16 +5479,18 @@ function SyntaxHighlight.bootstrap_parser(spec_name, on_done)
 	ts_waiters[spec_name] = { cb }
 	local function finish(ok, err)
 		ts_building[spec_name] = false
-		if not ok then
-			ts_failed[spec_name] = tostring(err)
+		local full_err = err
+		if not ok and err ~= nil then
+			local err_str = tostring(err)
+			full_err = err_str:find(guide, 1, true) and err_str or (err_str .. "\n" .. guide)
+			ts_failed[spec_name] = full_err
 		end
 		local waiters = ts_waiters[spec_name] or {}
 		ts_waiters[spec_name] = {}
 		for _, fn in ipairs(waiters) do
-			pcall(fn, ok, err)
+			pcall(fn, ok, full_err)
 		end
 	end
-	local p = Helpers.get_platform()
 	local os_name = p.os
 	local compiler_exe, compiler_name = Helpers.find_c_compiler(p)
 	if not compiler_exe then
@@ -5738,7 +5909,10 @@ local function setup_compiled_language(group_name, lang, display_name, query_str
 			local function attach_all_buffers()
 				local ok_add, add_err = SyntaxHighlight.ts_add(lang, { path = parser })
 				if not ok_add then
-					vim.notify("[Bootstrap] Cannot load " .. lang .. " parser: " .. tostring(add_err), vim.log.levels.WARN)
+					vim.notify(
+						"[Bootstrap] Cannot load " .. lang .. " parser: " .. tostring(add_err) .. "\n" .. Helpers.manual_install_guide("tree-sitter", Helpers.get_platform()),
+						vim.log.levels.WARN
+					)
 					return
 				end
 				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -5794,7 +5968,10 @@ local function setup_markdown_syntax()
 				local ok_md, md_err = SyntaxHighlight.ts_add("markdown", { path = md_parser })
 				local ok_mdi, mdi_err = SyntaxHighlight.ts_add("markdown_inline", { path = mdi_parser })
 				if not (ok_md and ok_mdi) then
-					vim.notify("[Bootstrap] Cannot load markdown parsers: " .. tostring(md_err or mdi_err), vim.log.levels.WARN)
+					vim.notify(
+						"[Bootstrap] Cannot load markdown parsers: " .. tostring(md_err or mdi_err) .. "\n" .. Helpers.manual_install_guide("tree-sitter", Helpers.get_platform()),
+						vim.log.levels.WARN
+					)
 					return
 				end
 				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
@@ -5959,9 +6136,11 @@ local function find_github_release_asset(repo, match_fn, cb)
 		not_found = "No matching release asset in " .. repo .. " for current OS/arch",
 	}, cb)
 end
-local function unsupported(what, p, hint)
-	return string.format("No prebuilt %s for %s/%s%s%s", what, tostring(p.os), tostring(p.arch or p.raw_arch),
+local function unsupported(what, p, hint, guide_tool)
+	local base = string.format("No prebuilt %s for %s/%s%s%s", what, tostring(p.os), tostring(p.arch or p.raw_arch),
 		p.libc == "musl" and " (musl)" or "", hint and ("; " .. hint) or "")
+	local guide = Helpers.manual_install_guide(guide_tool or what, p)
+	return base .. (guide ~= "" and ("\n" .. guide) or "")
 end
 function Lsp.rust_analyzer_asset(p)
 	local triple
@@ -5979,20 +6158,20 @@ function Lsp.rust_analyzer_asset(p)
 		})[p.arch or ""]
 	end
 	if not triple then
-		return nil, unsupported("rust-analyzer", p, "install it with `rustup component add rust-analyzer` or your package manager")
+		return nil, unsupported("rust-analyzer", p, nil, "rust-analyzer")
 	end
 	return "rust-analyzer-" .. triple .. (p.is_win and ".zip" or ".gz"), nil, triple
 end
 function Lsp.clangd_ranker(p)
 	local os_slug = p.is_win and "windows" or p.is_mac and "mac" or p.is_linux and "linux" or nil
 	if not os_slug then
-		return nil, unsupported("clangd", p)
+		return nil, unsupported("clangd", p, nil, "clangd")
 	end
 	if p.is_linux and p.libc == "musl" then
-		return nil, unsupported("clangd", p, "the official builds are glibc-only; install clangd with your package manager")
+		return nil, unsupported("clangd", p, "the official builds are glibc-only", "clangd")
 	end
 	if p.arch ~= "x86_64" and p.arch ~= "arm64" then
-		return nil, unsupported("clangd", p, "no 32-bit/exotic builds are published")
+		return nil, unsupported("clangd", p, "no 32-bit/exotic builds are published", "clangd")
 	end
 	return function(name)
 		local lower = name:lower()
@@ -6012,7 +6191,7 @@ end
 function Lsp.lua_ls_suffix(p)
 	local os_slug = p.is_win and "win32" or p.is_mac and "darwin" or p.is_linux and "linux" or nil
 	if not os_slug then
-		return nil, unsupported("lua-language-server", p)
+		return nil, unsupported("lua-language-server", p, nil, "lua-language-server")
 	end
 	local arch_slug
 	if p.arch == "x86_64" then
@@ -6023,7 +6202,7 @@ function Lsp.lua_ls_suffix(p)
 		arch_slug = "ia32"
 	end
 	if not arch_slug then
-		return nil, unsupported("lua-language-server", p)
+		return nil, unsupported("lua-language-server", p, nil, "lua-language-server")
 	end
 	local musl = (p.is_linux and p.libc == "musl") and "-musl" or ""
 	return string.format("-%s-%s%s.%s", os_slug, arch_slug, musl, p.is_win and "zip" or "tar.gz")
@@ -6038,13 +6217,13 @@ function Lsp.node_target(p)
 		ext = ".tar.gz"
 	elseif p.is_linux then
 		if p.libc == "musl" then
-			return nil, unsupported("Node.js", p, "official Node builds are glibc-only; install nodejs+npm with your package manager")
+			return nil, unsupported("Node.js", p, "official Node builds are glibc-only", "pyright")
 		end
 		slug = ({ x86_64 = "linux-x64", arm64 = "linux-arm64", ppc64le = "linux-ppc64le" })[p.arch or ""]
 		ext = ".tar.xz"
 	end
 	if not slug then
-		return nil, unsupported("Node.js", p, "install nodejs+npm with your package manager")
+		return nil, unsupported("Node.js", p, nil, "pyright")
 	end
 	local folder = string.format("node-%s-%s", Lsp.NODE_VERSION, slug)
 	return {
@@ -6206,7 +6385,7 @@ local function install_gopls(bin_dir, done)
 	local p = Helpers.get_platform()
 	local go_exe = vim.fn.exepath("go")
 	if go_exe == "" or vim.fn.executable(go_exe) == 0 then
-		done(false, "Go toolchain ('go') not found on PATH; install Go to auto-install gopls")
+		done(false, "Go toolchain ('go') not found on PATH.")
 		return
 	end
 	local final_bin = Helpers.join_path(bin_dir, "gopls" .. p.exe)
@@ -6460,8 +6639,12 @@ function Lsp.bootstrap_and_start(server, bufnr)
 		Lsp.start_for_buffer(server, existing_cmd, bufnr)
 		return
 	end
+	local p = Helpers.get_platform()
 	if not server.install then
-		vim.notify("[Bootstrap] " .. server.name .. " not found and has no auto-install.", vim.log.levels.WARN)
+		vim.notify(
+			"[Bootstrap] " .. server.name .. " not found and has no auto-install.\n" .. Helpers.manual_install_guide(server.name, p),
+			vim.log.levels.WARN
+		)
 		return
 	end
 	if failed_servers[server.name] then
@@ -6479,6 +6662,7 @@ function Lsp.bootstrap_and_start(server, bufnr)
 			installing_servers[server.name] = false
 			local waiters = server_waiters[server.name] or {}
 			server_waiters[server.name] = {}
+			local guide = Helpers.manual_install_guide(server.name, p)
 			if ok then
 				local cmd = server.get_cmd()
 				if cmd then
@@ -6488,11 +6672,13 @@ function Lsp.bootstrap_and_start(server, bufnr)
 					end
 				else
 					failed_servers[server.name] = true
-					done("[Bootstrap] " .. server.name .. " installed but its launcher could not be resolved", vim.log.levels.ERROR)
+					done("[Bootstrap] " .. server.name .. " installed but its launcher could not be resolved.\n" .. guide, vim.log.levels.ERROR)
 				end
 			else
 				failed_servers[server.name] = true
-				done("[Bootstrap] Failed to install " .. server.name .. ": " .. tostring(err), vim.log.levels.ERROR)
+				local err_str = tostring(err)
+				local suffix = err_str:find(guide, 1, true) and "" or ("\n" .. guide)
+				done("[Bootstrap] Failed to install " .. server.name .. ": " .. err_str .. suffix, vim.log.levels.ERROR)
 			end
 		end)
 	end)
@@ -6544,16 +6730,16 @@ vim.keymap.set("i", "<C-n>", function()
 	end
 	vim.lsp.completion.get()
 	return ""
-end)
+end, Helpers.get_keymap_set_opts("Next completion", { expr = true }))
 vim.keymap.set("i", "<Tab>", function()
 	return vim.fn.pumvisible() == 1 and "<C-n>" or "<Tab>"
-end)
+end, Helpers.get_keymap_set_opts("Next completion", { expr = true }))
 vim.keymap.set("i", "<S-Tab>", function()
 	return vim.fn.pumvisible() == 1 and "<C-p>" or "<S-Tab>"
-end)
+end, Helpers.get_keymap_set_opts("Previous completion", { expr = true }))
 vim.keymap.set("i", "<CR>", function()
 	return vim.fn.pumvisible() == 1 and "<C-y>" or "<CR>"
-end)
+end, Helpers.get_keymap_set_opts("Aplly completion", { expr = true }))
 -- @#
 
 
@@ -6673,9 +6859,12 @@ StatusLine.setup()
 
 
 -- File preview
-local preview_on = false
-local preview_win = nil
-function CreatePreviewWindow(buf)
+local FilePreview = {
+	PREVIEW_ON = false,
+	PREVIEW_WIN = nil
+}
+
+function FilePreview.create_preview_window(buf)
 	local width = math.floor(vim.o.columns * 0.8)
 	local height = math.floor(vim.o.lines * 0.8)
 	local opts = {
@@ -6704,10 +6893,10 @@ function CreatePreviewWindow(buf)
 	vim.wo[win].winhighlight = "Normal:Normal,FloatBorder:FloatBorder"
 	return win
 end
-local function preview()
-	if preview_win and vim.api.nvim_win_is_valid(preview_win) then
-		vim.api.nvim_win_close(preview_win, true)
-		preview_win = nil
+function FilePreview.preview()
+	if FilePreview.PREVIEW_WIN and vim.api.nvim_win_is_valid(FilePreview.PREVIEW_WIN) then
+		vim.api.nvim_win_close(FilePreview.PREVIEW_WIN, true)
+		FilePreview.PREVIEW_WIN = nil
 	end
 	local cwin = vim.api.nvim_get_current_win()
 	local cbuf = vim.api.nvim_get_current_buf()
@@ -6721,61 +6910,247 @@ local function preview()
 			local success, _ = pcall(vim.api.nvim_buf_set_lines, buf, 0, -1, false, content)
 			if not success then return end
 			vim.bo[buf].filetype = file_type
-			preview_win = CreatePreviewWindow(buf)
+			FilePreview.PREVIEW_WIN = FilePreview.create_preview_window(buf)
 		end
 	end
 end
-vim.api.nvim_create_autocmd("CursorMoved", {
-	pattern = "*",
-	callback = function()
-		if preview_on then
-			preview()
+function FilePreview.setup()
+	vim.api.nvim_create_autocmd("CursorMoved", {
+		pattern = "*",
+		callback = function()
+			if FilePreview.PREVIEW_ON then
+				FilePreview.preview()
+			end
 		end
-	end
-})
+	})
+end
 vim.keymap.set("n", "<Leader>pr", function()
-	preview_on = not preview_on
-	if preview_on then
-		preview()
+	FilePreview.PREVIEW_ON = not FilePreview.PREVIEW_ON
+	if FilePreview.PREVIEW_ON then
+		FilePreview.preview()
 	end
-	if not preview_on and preview_win and vim.api.nvim_win_is_valid(preview_win) then
-		vim.api.nvim_win_close(preview_win, true)
-		preview_win = nil
+	if not FilePreview.PREVIEW_ON and FilePreview.PREVIEW_WIN and vim.api.nvim_win_is_valid(FilePreview.PREVIEW_WIN) then
+		vim.api.nvim_win_close(FilePreview.PREVIEW_WIN, true)
+		FilePreview.PREVIEW_WIN = nil
 	end
-end, { silent = true })
+end, Helpers.get_keymap_set_opts("Toggle file preview of file under cursor"))
 -- @#
 
 
--- Markdown LOAD_IMAGE → Kitty unicode placeholders
-vim.env.PATH = BinDir..":"..vim.env.PATH
-local function ensure_imagemagick()
-	if vim.fn.executable("magick") == 1 or vim.fn.executable(BinDir.."/magick") == 1 then
+-- Markdown LOAD_IMAGE → (only kitty-backend) unicode placeholders
+local MdImageLoading = {}
+
+local IMAGEMAGICK_REPOS = {
+	"ImageMagick/ImageMagick",
+	"ImageMagick/Dependencies",
+}
+local function has_imagemagick(bin_dir)
+	local local_magick = Helpers.join_path(bin_dir, "magick" .. (Helpers.is_windows_host() and ".exe" or ""))
+	return vim.fn.executable("magick") == 1
+		or vim.fn.executable("convert") == 1
+		or Helpers.is_executable_file(local_magick)
+		or Helpers.is_executable_file(Helpers.join_path(bin_dir, "magick"))
+end
+function MdImageLoading.imagemagick_asset_ranker(p)
+	if not p or p.is_win then
+		return nil, "Unsupported platform for ImageMagick bootstrap"
+	end
+	local arch = p.arch
+	if arch ~= "x86_64" and arch ~= "arm64" then
+		return nil, string.format("Unsupported architecture for ImageMagick bootstrap: %s", tostring(arch or p.raw_arch))
+	end
+	local function arch_matches(lower)
+		if arch == "x86_64" then
+			return lower:find("x86_64", 1, true) ~= nil or lower:find("amd64", 1, true) ~= nil
+		end
+		return lower:find("arm64", 1, true) ~= nil or lower:find("aarch64", 1, true) ~= nil
+	end
+	if p.is_linux then
+		return function(name)
+			if type(name) ~= "string" then return nil end
+			local lower = name:lower()
+			if not lower:match("%.appimage$") or not arch_matches(lower) then
+				return nil
+			end
+			if arch == "x86_64" then
+				return lower:find("gcc", 1, true) and 1 or 2
+			end
+			return 1
+		end
+	end
+	if p.is_mac or p.is_bsd then
+		return function(name)
+			if type(name) ~= "string" then return nil end
+			local lower = name:lower()
+			local is_archive = lower:match("%.tar%.gz$")
+				or lower:match("%.tgz$")
+				or lower:match("%.tar%.xz$")
+				or lower:match("%.txz$")
+				or lower:match("%.tar%.bz2$")
+				or lower:match("%.zip$")
+			if not is_archive or not arch_matches(lower) then
+				return nil
+			end
+			local os_match = false
+			if p.is_mac then
+				os_match = lower:find("macos", 1, true) ~= nil
+					or lower:find("darwin", 1, true) ~= nil
+					or lower:find("apple", 1, true) ~= nil
+			elseif p.is_bsd then
+				os_match = lower:find("bsd", 1, true) ~= nil
+					or (p.bsd and lower:find(p.bsd, 1, true) ~= nil)
+			end
+			if not os_match then
+				return nil
+			end
+			return lower:find("static", 1, true) and 1 or 2
+		end
+	end
+	return nil, string.format("Unsupported OS for ImageMagick bootstrap: %s", tostring(p.os))
+end
+local function notify_pkg_fallback(plat)
+	local p = plat or Helpers.get_platform()
+	local guide = Helpers.manual_install_guide("imagemagick", p)
+	vim.notify("[Bootstrap] ImageMagick not found (needed for non-PNG images).\n" .. guide, vim.log.levels.WARN)
+end
+local function install_from_github(plat, bin_dir, rank_asset)
+	local local_magick = Helpers.join_path(bin_dir, "magick")
+	local stage_dir = Helpers.join_path(vim.fn.stdpath("cache"), "_magick_stage")
+	local guide = Helpers.manual_install_guide("imagemagick", plat)
+	Helpers.with_job_progress("[Bootstrap] ImageMagick", function(done)
+		Helpers.github_find_asset({
+			repos = IMAGEMAGICK_REPOS,
+			latest = true,
+			rank = rank_asset,
+		}, function(asset, find_err)
+			local url = asset and asset.browser_download_url
+			if not url and plat.is_linux and plat.arch == "x86_64" then
+				url = "https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-35/ImageMagick-7.1.2-35-gcc-x86_64.AppImage"
+			end
+			if not url then
+				return done("[Bootstrap] ImageMagick release asset unavailable: " .. tostring(find_err) .. "\n" .. guide, vim.log.levels.WARN)
+			end
+			local function finalize_binary(candidate_exe, cleanup_dir)
+				pcall(vim.uv.fs_chmod, candidate_exe, 493) -- 0755
+				Helpers.verify_binary(candidate_exe, { "--version" }, { expect = "ImageMagick" }, function(ok, ver_err)
+					if ok then
+						done("[Bootstrap] ImageMagick installed successfully!")
+					else
+						if cleanup_dir then
+							Helpers.rm_rf(cleanup_dir)
+						end
+						Helpers.rm_rf(local_magick)
+						done("[Bootstrap] ImageMagick binary unusable (" .. tostring(ver_err) .. ").\n" .. guide, vim.log.levels.WARN)
+					end
+				end)
+			end
+			if plat.is_linux and (asset and asset.name or url):lower():match("%.appimage$") then
+				Helpers.download_from_url(url, { outpath = local_magick, timeout = 60000 }, function(dl_err)
+					if dl_err then
+						return done("[Bootstrap] ImageMagick download failed: " .. tostring(dl_err) .. "\n" .. guide, vim.log.levels.ERROR)
+					end
+					finalize_binary(local_magick, nil)
+				end)
+				return
+			end
+			Helpers.rm_rf(stage_dir)
+			Helpers.mkdir_p(stage_dir)
+			local dl_name = (asset and asset.name) or "magick_archive.tar.gz"
+			local archive_path = Helpers.join_path(stage_dir, dl_name)
+			local extract_dir = Helpers.join_path(stage_dir, "out")
+			Helpers.mkdir_p(extract_dir)
+			Helpers.download_from_url(url, { outpath = archive_path, timeout = 120000 }, function(dl_err)
+				if dl_err then
+					Helpers.rm_rf(stage_dir)
+					return done("[Bootstrap] ImageMagick download failed: " .. tostring(dl_err) .. "\n" .. guide, vim.log.levels.WARN)
+				end
+				Helpers.extract_archive(archive_path, extract_dir, { timeout = 120000 }, function(ext_err)
+					if ext_err then
+						Helpers.rm_rf(stage_dir)
+						return done("[Bootstrap] ImageMagick extract failed: " .. tostring(ext_err) .. "\n" .. guide, vim.log.levels.WARN)
+					end
+					local extracted_bin = Helpers.find_in_tree(extract_dir, "magick")
+						or Helpers.find_in_tree(extract_dir, "convert")
+					if not extracted_bin then
+						Helpers.rm_rf(stage_dir)
+						return done("[Bootstrap] No magick/convert binary found in archive.\n" .. guide, vim.log.levels.WARN)
+					end
+					local bundle_dir = Helpers.join_path(bin_dir, "imagemagick_dist")
+					local top_dir = Helpers.find_single_subdir(extract_dir)
+					Helpers.rm_rf(bundle_dir)
+					if Helpers.move_tree(top_dir, bundle_dir) then
+						local bundled_bin = Helpers.find_in_tree(bundle_dir, "magick")
+							or Helpers.find_in_tree(bundle_dir, "convert")
+						Helpers.rm_rf(stage_dir)
+						if bundled_bin then
+							pcall(vim.uv.fs_chmod, bundled_bin, 493) -- 0755
+							pcall(vim.uv.fs_unlink, local_magick)
+							if not vim.uv.fs_symlink(bundled_bin, local_magick) then
+								vim.uv.fs_copyfile(bundled_bin, local_magick)
+							end
+							finalize_binary(local_magick, bundle_dir)
+							return
+						end
+					end
+					Helpers.rm_rf(bundle_dir)
+					pcall(vim.uv.fs_unlink, local_magick)
+					local ok_cp, cp_err = vim.uv.fs_copyfile(extracted_bin, local_magick)
+					Helpers.rm_rf(stage_dir)
+					if not ok_cp then
+						return done("[Bootstrap] Failed to place ImageMagick binary: " .. tostring(cp_err) .. "\n" .. guide, vim.log.levels.WARN)
+					end
+					finalize_binary(local_magick, nil)
+				end)
+			end)
+		end)
+	end)
+end
+local function ensure_imagemagick(bin_dir)
+	if has_imagemagick(bin_dir) then
 		return true
 	end
-	vim.notify("[Bootstrap] Downloading portable ImageMagick AppImage...")
-	local out = BinDir.."/magick"
-	local cmd = string.format(
-		"curl -L -o '%s' 'https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-35/ImageMagick-7.1.2-35-gcc-x86_64.AppImage' && chmod +x '%s'",
-		out, out
-	)
-	vim.fn.jobstart(cmd, {
-		on_exit = function(_, code)
-			if code == 0 then
-				vim.notify("[Bootstrap] ImageMagick installed successfully!")
-			else
-				vim.notify("[Bootstrap] ImageMagick download failed", vim.log.levels.ERROR)
+	local plat = Helpers.get_platform()
+	local rank_asset = MdImageLoading.imagemagick_asset_ranker(plat)
+	if not rank_asset then
+		notify_pkg_fallback(plat)
+		return false
+	end
+	if plat.is_mac and vim.fn.executable("brew") == 1 then
+		Helpers.with_job_progress("[Bootstrap] ImageMagick (brew)", function(done)
+			local ok_sp, sp_err = pcall(vim.system, { "brew", "install", "imagemagick" }, {
+				text = true,
+				timeout = 300000,
+			}, vim.schedule_wrap(function(res)
+				if res.code == 0 and has_imagemagick(bin_dir) then
+					return done("[Bootstrap] ImageMagick installed via Homebrew!")
+				end
+				done(nil)
+				install_from_github(plat, bin_dir, rank_asset)
+			end))
+			if not ok_sp then
+				done(nil)
+				install_from_github(plat, bin_dir, rank_asset)
 			end
-		end,
-	})
+		end)
+		return false
+	end
+	install_from_github(plat, bin_dir, rank_asset)
 	return false
 end
-vim.schedule(function()
-	ensure_imagemagick()
-end)
-local is_kitty = vim.env.KITTY_WINDOW_ID ~= nil or (vim.env.TERM or ""):lower():find("kitty") ~= nil
-if is_kitty then
+function MdImageLoading.setup()
+	if Helpers.is_windows_host() then
+		return
+	end
+	local bin_dir = Helpers.get_bin_dir()
+	Helpers.ensure_on_path(bin_dir)
+	vim.schedule(function()
+		ensure_imagemagick(bin_dir)
+	end)
+	local is_kitty = vim.env.KITTY_WINDOW_ID ~= nil or (vim.env.TERM or ""):lower():find("kitty") ~= nil
+	if not is_kitty then
+		return
+	end
 	local ns = vim.api.nvim_create_namespace("load_image_kitty")
-	local tty_file = nil
 	local uv = vim.uv or vim.loop
 	local function write(data)
 		if not data or data == "" then return end
@@ -6784,8 +7159,11 @@ if is_kitty then
 	local image_ids = {}
 	local next_id = 1
 	local transmitted = {}
+	local pending_downloads = {}
+	local cache_dir = Helpers.join_path(vim.fn.stdpath("cache"), "markdown_images")
+	Helpers.mkdir_p(cache_dir)
 	local function ensure_hl(id)
-		local name = "KittyImg"..id
+		local name = "KittyImg" .. id
 		if vim.fn.hlexists(name) == 0 then
 			local r = math.floor(id / 65536) % 256
 			local g = math.floor(id / 256) % 256
@@ -6797,40 +7175,44 @@ if is_kitty then
 		end
 		return name
 	end
-	local function fetch_remote_image(url)
+	local function fetch_remote_image(url, on_ready)
 		if not url or url == "" then return nil end
-		local ext = url:match("%.([%w]+)$")
+		local clean_url = url:match("^([^?#]+)") or url
+		local ext = clean_url:match("%.([%w]+)$")
 		if not ext or #ext > 4 then ext = "png" end
 		local hash = vim.fn.sha256(url)
-		local cache_dir = vim.fn.stdpath("cache").."/markdown_images"
-		vim.fn.mkdir(cache_dir, "p")
-		local local_path = string.format("%s/%s.%s", cache_dir, hash, ext)
-		if vim.fn.filereadable(local_path) == 1 then
+		local local_path = Helpers.join_path(cache_dir, string.format("%s.%s", hash, ext))
+		if Helpers.is_regular_file(local_path) then
 			return local_path
 		end
-		local download_cmd = ""
-		if vim.fn.executable("curl") == 1 then
-			download_cmd = string.format("curl -s -L %s -o %s", vim.fn.shellescape(url), vim.fn.shellescape(local_path))
-		elseif vim.fn.executable("wget") == 1 then
-			download_cmd = string.format("wget -q %s -O %s", vim.fn.shellescape(url), vim.fn.shellescape(local_path))
-		else
-			return nil
-		end
-		local success = os.execute(download_cmd)
-		if success == 0 or success == true then
-			return local_path
+		if not pending_downloads[url] then
+			pending_downloads[url] = true
+			Helpers.download_from_url(url, {
+				outpath = local_path,
+				timeout = 30000,
+				allow_loopback_http = Helpers.allow_loopback_http,
+			}, function(err)
+				pending_downloads[url] = nil
+				if err then
+					vim.notify("[load_image_kitty] Failed to download image: " .. tostring(err), vim.log.levels.WARN)
+					return
+				end
+				if Helpers.is_regular_file(local_path) and on_ready then
+					vim.schedule(on_ready)
+				end
+			end)
 		end
 		return nil
 	end
 	local function prepare_image(path)
 		local ext = path:sub(-4):lower()
 		if ext == ".png" then return path end
-		local tmp_path = "/tmp/kitty_"..vim.fn.sha256(path)..".png"
-		if vim.fn.filereadable(tmp_path) == 0 then
-			local magick = vim.fn.executable("magick") == 1 and "magick" or "convert"
-			if vim.fn.executable(magick) == 1 then
-				vim.fn.system(string.format("%s %s %s",
-					magick, vim.fn.shellescape(path), vim.fn.shellescape(tmp_path)))
+		local tmp_path = Helpers.join_path(cache_dir, "converted_" .. vim.fn.sha256(path) .. ".png")
+		if not Helpers.is_regular_file(tmp_path) then
+			local magick = vim.fn.executable("magick") == 1 and "magick"
+				or (vim.fn.executable("convert") == 1 and "convert" or nil)
+			if magick then
+				vim.fn.system({ magick, path, tmp_path })
 			else
 				return nil
 			end
@@ -6872,7 +7254,7 @@ if is_kitty then
 		local f = io.open(path, "rb")
 		if not f then return nil, nil end
 		local header = f:read(24)
-		if not header then f:close(); return nil, nil end
+		if not header or #header < 24 then f:close(); return nil, nil end
 		if header:sub(2, 4) == "PNG" then
 			f:close()
 			local w = string.byte(header, 17) * 16777216 + string.byte(header, 18) * 65536 + string.byte(header, 19) * 256 + string.byte(header, 20)
@@ -6884,7 +7266,7 @@ if is_kitty then
 			local data = f:read("*a")
 			f:close()
 			local i = 1
-			while i < #data do
+			while i < #data - 8 do
 				if string.byte(data, i) ~= 0xFF then
 					i = i + 1
 				else
@@ -6901,14 +7283,16 @@ if is_kitty then
 					end
 				end
 			end
+			return nil, nil
 		end
 		f:close()
 		return nil, nil
 	end
 	local function transmit(id, path, cols, rows)
-		local key = id..":"..cols.."x"..rows
+		local key = id .. ":" .. cols .. "x" .. rows
 		if transmitted[key] then return end
-		local b64 = vim.base64.encode(vim.fn.fnamemodify(path, ":p")):gsub("%-", "/")
+		local abs_path = Helpers.resolve_path(path)
+		local b64 = vim.base64.encode(abs_path):gsub("%-", "+"):gsub("_", "/")
 		local chunks = {}
 		for i = 1, #b64, 4096 do
 			table.insert(chunks, b64:sub(i, i + 4095))
@@ -6920,12 +7304,12 @@ if is_kitty then
 			else
 				ctrl = string.format("m=%d", (i == #chunks) and 0 or 1)
 			end
-			write("\x1b_G"..ctrl..";"..chunk.."\x1b\\")
+			write("\x1b_G" .. ctrl .. ";" .. chunk .. "\x1b\\")
 			uv.sleep(1)
 		end
 		transmitted[key] = true
 		local control_p = string.format("a=p,i=%d,p=%d,c=%d,r=%d,q=2,U=1,C=1", id, id, cols, rows)
-		write("\x1b_G"..control_p.."\x1b\\")
+		write("\x1b_G" .. control_p .. "\x1b\\")
 	end
 	local function refresh(buf)
 		if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].filetype ~= "markdown" then return end
@@ -6944,12 +7328,14 @@ if is_kitty then
 			local local_p = line:match('%-%-%s*LOAD_IMAGE%s*=%s*"([^"]+)"%s*%-%-')
 			if local_p then
 				if local_p:match("^https?://") then
-					target_path = fetch_remote_image(local_p)
+					target_path = fetch_remote_image(local_p, function()
+						pcall(refresh, buf)
+					end)
 				else
-					target_path = vim.fn.expand(local_p)
+					target_path = Helpers.resolve_path(vim.fn.expand(local_p))
 				end
 			end
-			if target_path and vim.fn.filereadable(target_path) == 1 then
+			if target_path and Helpers.is_regular_file(target_path) then
 				local id = image_ids[target_path]
 				if not id then
 					id = next_id
@@ -6974,14 +7360,14 @@ if is_kitty then
 				end
 				cols, rows = math.max(1, cols), math.max(1, rows)
 				local png_path = prepare_image(target_path)
-				if png_path and vim.fn.filereadable(png_path) == 1 then
+				if png_path and Helpers.is_regular_file(png_path) then
 					transmit(id, png_path, cols, rows)
 					local virt = {}
 					for r = 0, rows - 1 do
 						local row_d = diacritic(r)
 						local cells = {}
 						for c = 0, cols - 1 do
-							cells[#cells + 1] = PH..row_d..diacritic(c)
+							cells[#cells + 1] = PH .. row_d .. diacritic(c)
 						end
 						virt[#virt + 1] = { { table.concat(cells), hl } }
 					end
@@ -6989,7 +7375,7 @@ if is_kitty then
 					local draw_above = (i >= total_lines)
 					vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, {
 						virt_lines = virt,
-						virt_lines_above = draw_above
+						virt_lines_above = draw_above,
 					})
 				end
 			end
@@ -6997,51 +7383,149 @@ if is_kitty then
 	end
 	local group = vim.api.nvim_create_augroup("LoadImageKitty", { clear = true })
 	vim.api.nvim_create_autocmd(
-		{ "BufReadPost", "BufEnter", "BufWritePost", "TextChanged", "InsertLeave" }, {
-		group = group,
-		pattern = { "*.md", "*.markdown" },
-		callback = function(ev)
-			vim.schedule(function() pcall(refresh, ev.buf) end)
-		end,
-	})
-	vim.api.nvim_create_autocmd("VimLeavePre", {
-		group = group,
-		callback = function() if tty_file then pcall(function() tty_file:close() end) end end,
+		{ "BufReadPost", "BufEnter", "BufWritePost", "TextChanged", "InsertLeave" },
+		{
+			group = group,
+			pattern = { "*.md", "*.markdown" },
+			callback = function(ev)
+				vim.schedule(function() pcall(refresh, ev.buf) end)
+			end,
+		}
+	)
+end
+MdImageLoading.setup()
+-- @#
+
+
+-- Cursor animating (W.I.P)
+local CursorAnimate = {
+	OLDCURPOS = nil,
+	NEWCURPOS = nil,
+	FLOATWIN = nil,
+	FLOATBUF = nil,
+	TIMER = nil
+}
+
+local function screen_pos(win, pos)
+	local ok, sp = pcall(vim.fn.screenpos, win, pos[1], pos[2] + 1)
+	if not ok or sp.row == 0 then
+		return nil
+	end
+	return { row = sp.row, col = sp.col }
+end
+local function char_under(pos)
+	local line = vim.fn.getline(pos[1])
+	local col = pos[2] + 1
+	local ch = vim.fn.strcharpart(line, vim.fn.charidx(line, col - 1), 1)
+	if ch == "" then
+		ch = " "
+	end
+	return ch
+end
+local function ensure_float()
+	if CursorAnimate.FLOATBUF == nil or not vim.api.nvim_buf_is_valid(CursorAnimate.FLOATBUF) then
+		CursorAnimate.FLOATBUF = vim.api.nvim_create_buf(false, true)
+	end
+	if CursorAnimate.FLOATWIN == nil or not vim.api.nvim_win_is_valid(CursorAnimate.FLOATWIN) then
+		CursorAnimate.FLOATWIN = vim.api.nvim_open_win(CursorAnimate.FLOATBUF, false, {
+			relative = "editor",
+			row = 0,
+			col = 0,
+			width = 1,
+			height = 1,
+			style = "minimal",
+			focusable = false,
+			zindex = 200,
+		})
+		vim.api.nvim_set_hl(0, "AnimCursor", { reverse = true })
+		vim.wo[CursorAnimate.FLOATWIN].winhighlight = "Normal:AnimCursor"
+	end
+end
+function CursorAnimate.cursor_animate()
+	local win = vim.api.nvim_get_current_win()
+	local cur = vim.api.nvim_win_get_cursor(0)
+	if CursorAnimate.OLDCURPOS == nil then
+		CursorAnimate.OLDCURPOS = cur
+		return
+	end
+	CursorAnimate.NEWCURPOS = cur
+	local from = screen_pos(win, CursorAnimate.OLDCURPOS)
+	local to = screen_pos(win, CursorAnimate.NEWCURPOS)
+	if from and to and (from.row ~= to.row or from.col ~= to.col) then
+		ensure_float()
+		vim.api.nvim_buf_set_lines(CursorAnimate.FLOATBUF, 0, -1, false, { char_under(CursorAnimate.NEWCURPOS) })
+		if CursorAnimate.TIMER then
+			CursorAnimate.TIMER:stop() ---@diagnostic disable-line: undefined-field
+			CursorAnimate.TIMER:close() ---@diagnostic disable-line: undefined-field
+			CursorAnimate.TIMER = nil
+		end
+		local steps = 6
+		local i = 0
+		CursorAnimate.TIMER = vim.uv.new_timer()
+		CursorAnimate.TIMER:start(0, 16, vim.schedule_wrap(function() ---@diagnostic disable-line: undefined-field
+			i = i + 1
+			local t = i / steps
+			local row = math.floor(from.row + (to.row - from.row) * t + 0.5)
+			local col = math.floor(from.col + (to.col - from.col) * t + 0.5)
+			if CursorAnimate.FLOATWIN and vim.api.nvim_win_is_valid(CursorAnimate.FLOATWIN) then
+			vim.api.nvim_win_set_config(CursorAnimate.FLOATWIN, {
+					relative = "editor",
+					row = row - 1,
+					col = col - 1,
+				})
+			end
+			if i >= steps then
+				if CursorAnimate.TIMER == nil then return end
+				CursorAnimate.TIMER:stop() ---@diagnostic disable-line: undefined-field
+				CursorAnimate.TIMER:close() ---@diagnostic disable-line: undefined-field
+				CursorAnimate.TIMER = nil
+			end
+		end))
+	end
+	CursorAnimate.OLDCURPOS = CursorAnimate.NEWCURPOS
+end
+function CursorAnimate.setup()
+	local cursor_animate_augroup = vim.api.nvim_create_augroup("CurAnim", { clear = true })
+	vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+		group = cursor_animate_augroup,
+		pattern = "*",
+		callback = function()
+			CursorAnimate.cursor_animate()
+		end
 	})
 end
 -- @#
 
-
 -- Search highlight
 vim.opt.hlsearch = false
-function Toggle_hlsearch()
+local function toggle_hlsearch()
 	vim.opt.hlsearch = not vim.opt.hlsearch:get()  ---@diagnostic disable-line: undefined-field
 end
+vim.keymap.set("n", "<Leader>h", toggle_hlsearch, Helpers.get_keymap_set_opts("Toggle search highlight"))
 -- @#
 
 
 -- Keymaps
-vim.keymap.set("n", "<C-l>", "<C-w>l", { silent = true })
-vim.keymap.set("n", "<C-h>", "<C-w>h", { silent = true })
-vim.keymap.set("n", "<C-k>", "<C-w>k", { silent = true })
-vim.keymap.set("n", "<C-j>", "<C-w>j", { silent = true })
-vim.keymap.set("n", "<Leader>h", Toggle_hlsearch, { silent = true })
-vim.keymap.set("n", "<Leader>n", ":next<CR>", { silent = true })
-vim.keymap.set("n", "<Leader>p", ":prev<CR>", { silent = true })
-vim.keymap.set("n", "<Leader>bf", ":let g:netrw_banner = 1<CR>:Ex<CR>", { silent = true })
-vim.keymap.set("n", "<Leader>sc", ":so ~/.config/nvim/init.lua <CR>", { silent = true })
-vim.keymap.set("n", "<Leader>o", ":only<CR>", { silent = true })
+vim.keymap.set("n", "<C-l>", "<C-w>l", Helpers.get_keymap_set_opts("Move to right window"))
+vim.keymap.set("n", "<C-h>", "<C-w>h", Helpers.get_keymap_set_opts("Move to left window"))
+vim.keymap.set("n", "<C-k>", "<C-w>k", Helpers.get_keymap_set_opts("Move to upper window"))
+vim.keymap.set("n", "<C-j>", "<C-w>j", Helpers.get_keymap_set_opts("Move to lower window"))
+vim.keymap.set("n", "<Leader>n", ":next<CR>", Helpers.get_keymap_set_opts("Next file in arglist"))
+vim.keymap.set("n", "<Leader>p", ":prev<CR>", Helpers.get_keymap_set_opts("Previous file in arglist"))
+vim.keymap.set("n", "<Leader>bf", ":let g:netrw_banner = 1<CR>:Ex<CR>", Helpers.get_keymap_set_opts("Open netrw file explorer with banner"))
+vim.keymap.set("n", "<Leader>sc", ":so ~/.config/nvim/init.lua <CR>", Helpers.get_keymap_set_opts("Source init.lua"))
+vim.keymap.set("n", "<Leader>o", ":only<CR>", Helpers.get_keymap_set_opts("Close other windows"))
 
-vim.keymap.set("n", "<Leader>q", "<C-\\><C-n>:q!<CR>", { silent = true })
-vim.keymap.set({ "n", "v" }, "<Leader>y", '"+y', { silent = true })
-vim.keymap.set("n", "<CR>", "za", { silent = true })
-vim.keymap.set({ "n", "v" }, "<Leader>qa", ":qa!<CR>", { silent = true })
-vim.keymap.set("t", "<Leader>qa", "<C-\\><C-n>:qa!<CR>", { silent = true })
+vim.keymap.set("n", "<Leader>q", "<C-\\><C-n>:q!<CR>", Helpers.get_keymap_set_opts("Force quit current window"))
+vim.keymap.set({ "n", "v" }, "<Leader>y", '"+y', Helpers.get_keymap_set_opts("Yank to system clipboard"))
+vim.keymap.set("n", "<CR>", "za", Helpers.get_keymap_set_opts("Toggle fold under cursor"))
+vim.keymap.set({ "n", "v" }, "<Leader>qa", ":qa!<CR>", Helpers.get_keymap_set_opts("Force quit all windows"))
+vim.keymap.set("t", "<Leader>qa", "<C-\\><C-n>:qa!<CR>", Helpers.get_keymap_set_opts("Force quit all windows from terminal"))
 
-vim.keymap.set("n", "<Leader>s", ":%s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", { silent = true })
-vim.keymap.set("x", "<leader>s", [["vy:%s/\V<C-r>=escape(@v, '/\')<CR>//g<Left><Left>]], { silent = true })
-vim.keymap.set("n", "<Leader>S", ":s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", { silent = true })
-vim.keymap.set("x", "<leader>S", [["vy:s/\V<C-r>=escape(@v, '/\')<CR>//<Left><Left>]], { silent = true })
+vim.keymap.set("n", "<Leader>s", ":%s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", Helpers.get_keymap_set_opts("Substitute word under cursor in buffer"))
+vim.keymap.set("x", "<leader>s", [["vy:%s/\V<C-r>=escape(@v, '/\')<CR>//g<Left><Left>]], Helpers.get_keymap_set_opts("Substitute visual selection in buffer"))
+vim.keymap.set("n", "<Leader>S", ":s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", Helpers.get_keymap_set_opts("Substitute word under cursor on line"))
+vim.keymap.set("x", "<leader>S", [["vy:s/\V<C-r>=escape(@v, '/\')<CR>//<Left><Left>]], Helpers.get_keymap_set_opts("Substitute visual selection on line"))
 
 
 local function visual_wrap(left, right)
@@ -7055,24 +7539,23 @@ local function visual_wrap(left, right)
 		return map[m]
 	end
 end
-vim.keymap.set("n", '<Leader>"', ':s/\\<<C-r><C-w>\\>/"<C-r><C-w>"/ <CR>')
-vim.keymap.set("x", '<leader>"', visual_wrap('"', '"'), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>'", ":s/\\<<C-r><C-w>\\>/'<C-r><C-w>'/ <CR>")
-vim.keymap.set("x", "<leader>'", visual_wrap("'", "'"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>{", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>")
-vim.keymap.set("x", "<leader>{", visual_wrap("{", "}"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>}", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>")
-vim.keymap.set("x", "<leader>}", visual_wrap("{", "}"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>(", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>")
-vim.keymap.set("x", "<leader>(", visual_wrap("(", ")"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>)", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>")
-vim.keymap.set("x", "<leader>)", visual_wrap("(", ")"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>[", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>")
-vim.keymap.set("x", "<leader>[", visual_wrap("[", "]"), { expr = true, silent = true })
-vim.keymap.set("n", "<Leader>]", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>")
-vim.keymap.set("x", "<leader>]", visual_wrap("[", "]"), { expr = true, silent = true })
+vim.keymap.set("n", '<Leader>"', ':s/\\<<C-r><C-w>\\>/"<C-r><C-w>"/ <CR>', Helpers.get_keymap_set_opts('Wrap word under cursor in double quotes'))
+vim.keymap.set("x", '<leader>"', visual_wrap('"', '"'), Helpers.get_keymap_set_opts('Wrap visual selection in double quotes', { expr = true }))
+vim.keymap.set("n", "<Leader>'", ":s/\\<<C-r><C-w>\\>/'<C-r><C-w>'/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in single quotes"))
+vim.keymap.set("x", "<leader>'", visual_wrap("'", "'"), Helpers.get_keymap_set_opts("Wrap visual selection in single quotes", { expr = true }))
+vim.keymap.set("n", "<Leader>{", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in curly braces"))
+vim.keymap.set("x", "<leader>{", visual_wrap("{", "}"), Helpers.get_keymap_set_opts("Wrap visual selection in curly braces", { expr = true }))
+vim.keymap.set("n", "<Leader>}", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in curly braces"))
+vim.keymap.set("x", "<leader>}", visual_wrap("{", "}"), Helpers.get_keymap_set_opts("Wrap visual selection in curly braces", { expr = true }))
+vim.keymap.set("n", "<Leader>(", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in parentheses"))
+vim.keymap.set("x", "<leader>(", visual_wrap("(", ")"), Helpers.get_keymap_set_opts("Wrap visual selection in parentheses", { expr = true }))
+vim.keymap.set("n", "<Leader>)", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in parentheses"))
+vim.keymap.set("x", "<leader>)", visual_wrap("(", ")"), Helpers.get_keymap_set_opts("Wrap visual selection in parentheses", { expr = true }))
+vim.keymap.set("n", "<Leader>[", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in square brackets"))
+vim.keymap.set("x", "<leader>[", visual_wrap("[", "]"), Helpers.get_keymap_set_opts("Wrap visual selection in square brackets", { expr = true }))
+vim.keymap.set("n", "<Leader>]", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in square brackets"))
+vim.keymap.set("x", "<leader>]", visual_wrap("[", "]"), Helpers.get_keymap_set_opts("Wrap visual selection in square brackets", { expr = true }))
 -- @#
-
 
 
 -- Always keep at the bottom
