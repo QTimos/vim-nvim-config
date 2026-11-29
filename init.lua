@@ -1,6 +1,33 @@
-local unpack = table.unpack or unpack
 -- Helpers
-local Helpers = {}
+local Helpers = {
+	GITHUB_API = "https://api.github.com/",
+	GITHUB_DL = "https://github.com/",
+}
+local unpack = table.unpack or unpack  ---@diagnostic disable-line: deprecated
+local jit_comp = jit  ---@diagnostic disable-line: undefined-global
+
+local UTF8_PATS = {
+	"[%z\1-\127]",
+	"[\194-\223][\128-\191]",
+	"[\224-\239][\128-\191][\128-\191]",
+	"[\240-\244][\128-\191][\128-\191][\128-\191]",
+}
+local function iter_utf8_or_bytes(str)
+	local i, len = 1, #str
+	return function()
+		if i > len then return nil end
+		for _, pat in ipairs(UTF8_PATS) do
+			local s, e = str:find("^" .. pat, i)
+			if s then
+				i = e + 1
+				return str:sub(s, e)
+			end
+		end
+		local b = str:sub(i, i)
+		i = i + 1
+		return b
+	end
+end
 function Helpers.get_os()
 	if Helpers._os_cache then
 		return Helpers._os_cache.os, Helpers._os_cache.arch, Helpers._os_cache
@@ -9,14 +36,14 @@ function Helpers.get_os()
 	local uv = vim and (vim.uv or vim.loop)
 	if uv and uv.os_uname then
 		local uname = uv.os_uname()
-		raw_os      = uname.sysname or ""
-		raw_arch    = uname.machine or ""
+		raw_os = uname.sysname or ""
+		raw_arch = uname.machine or ""
 		raw_release = uname.release or ""
 		raw_version = uname.version or ""
 	end
-	if jit then
-		if raw_os == "" then raw_os = jit.os or "" end
-		if raw_arch == "" then raw_arch = jit.arch or "" end
+	if jit_comp then
+		if raw_os == "" then raw_os = jit_comp.os or "" end
+		if raw_arch == "" then raw_arch = jit_comp.arch or "" end
 	end
 	if raw_os == "" then
 		local sep = package and package.config and package.config:sub(1, 1)
@@ -124,6 +151,42 @@ function Helpers.get_os()
 	}
 	return Helpers._os_cache.os, Helpers._os_cache.arch, Helpers._os_cache
 end
+function Helpers.print_module_functions(module)
+	if type(module) ~= "table" then
+		print("Error: Expected a table (module), got " .. type(module))
+		return
+	end
+	local func_names = {}
+	for k, v in pairs(module) do
+		if type(v) == "function" then
+			table.insert(func_names, k)
+		end
+	end
+	table.sort(func_names, function(a, b)
+		return tostring(a) < tostring(b)
+	end)
+	print("=== Module Functions ===")
+	if #func_names == 0 then
+		print("(No functions found)")
+		return
+	end
+	for _, name in ipairs(func_names) do
+		print(string.format("%-25s | %s", tostring(name), tostring(module[name])))
+	end
+	print("========================")
+end
+function Helpers.get_keymap_set_opts(desc, extra_opts)
+	local opts = {
+		silent = true,
+	}
+	if desc and #desc > 0 then
+		opts.desc = desc
+	end
+	if extra_opts then
+		opts = vim.tbl_extend("force", opts, extra_opts)
+	end
+	return opts
+end
 function Helpers.split(str, sep)
 	if str == nil then return {} end
 	local parts = {}
@@ -180,15 +243,14 @@ function Helpers.replace_char(str, chars, to, flag)
 	if str == nil then return nil end
 	if not chars or #chars == 0 then return str end
 	to = to or ""
-	local utf8_char = "[%z\1-\127\194-\244][\128-\191]*"
 	local lookup = {}
-	for cp in chars:gmatch(utf8_char) do
+	for cp in iter_utf8_or_bytes(chars) do
 		lookup[cp] = true
 	end
 	local res = {}
 	local global = (flag == "g")
 	local replaced = false
-	for cp in str:gmatch(utf8_char) do
+	for cp in iter_utf8_or_bytes(str) do
 		if (global or not replaced) and lookup[cp] then
 			res[#res + 1] = to
 			replaced = true
@@ -263,9 +325,11 @@ function Helpers.with_job_progress(title, start_fn)
 	end
 end
 local function is_windows_host()
-	if SYS and SYS.is_win ~= nil then return SYS.is_win end
+	local sys = rawget(_G, "SYS")
+	if type(sys) == "table" and sys.is_win ~= nil then return sys.is_win end
 	return Helpers.get_os() == "Windows"
 end
+Helpers.is_windows_host = is_windows_host
 local function is_root_path(norm)
 	if norm == "/"
 		or norm:match("^[A-Za-z]:/?$") ~= nil
@@ -357,7 +421,7 @@ function Helpers.rm_rf(path)
 	local win = is_windows_host()
 	if lst.type ~= "directory" then
 		if win then
-			pcall(vim.uv.fs_chmod, norm, 438) -- 0666: clear read-only bit (e.g., .git objects)
+			pcall(vim.uv.fs_chmod, norm, 438) -- 0666
 		end
 		local ok, err = vim.uv.fs_unlink(norm)
 		if not ok and win and lst.type == "link" then
@@ -365,9 +429,10 @@ function Helpers.rm_rf(path)
 		end
 		return ok, err
 	end
+	pcall(vim.uv.fs_chmod, norm, win and 511 or 493)
 	local req, scan_err = vim.uv.fs_scandir(norm)
 	if not req then
-		pcall(vim.uv.fs_chmod, norm, 493) -- 0755 retry if directory lacked read/exec
+		pcall(vim.uv.fs_chmod, norm, 493) -- 0755
 		req, scan_err = vim.uv.fs_scandir(norm)
 		if not req then return false, scan_err end
 	end
@@ -415,7 +480,7 @@ function Helpers.touch(path)
 		local ok, err = Helpers.mkdir_p(parent)
 		if not ok then return false, err end
 	end
-	local fd, err = vim.uv.fs_open(norm, "a", 420) -- 0644, non-truncating
+	local fd, err = vim.uv.fs_open(norm, "a", 420) -- 0644
 	if not fd then return false, err end
 	pcall(vim.uv.fs_futime, fd, now, now)
 	vim.uv.fs_close(fd)
@@ -531,9 +596,95 @@ function Helpers.print_table(table_obj, indent, visited)
 	end
 	visited[table_obj] = nil
 end
+local function dedent(s)
+	return ("\n" .. s):gsub("\n    ", "\n"):sub(2)
+end
+local function ps_quote(s)
+	return "'" .. (tostring(s):gsub("'", "''")) .. "'"
+end
+local function tail(s, mode)
+	mode = mode or {}
+	s = vim.trim(s or "")
+	local lines = vim.split(s, "\n", { plain = true, trimempty = true })
+	local line
+	if mode.prefer_traceback and s:find("Traceback", 1, true) then
+		line = lines[#lines]
+	elseif mode.prefer_last then
+		line = lines[#lines] or lines[1]
+	else
+		line = lines[1]
+	end
+	line = line or ""
+	return #line > 300 and (line:sub(1, 300) .. "...") or line
+end
+local function run_process(cmd, opts, on_done)
+	opts = opts or {}
+	local tail_mode = opts.tail_mode == "last" and { prefer_last = true } or { prefer_traceback = true }
+	local ok, spawn_err = pcall(vim.system, cmd,
+		{ text = true, stdin = opts.stdin, timeout = opts.timeout_ms },
+		vim.schedule_wrap(function(res)
+			if res.code == 0 then return on_done(nil) end
+			local why
+			if res.code == nil or (res.signal or 0) ~= 0 then
+				why = "timed out"
+			else
+				why = string.format("exit %d: %s", res.code, tail(res.stderr, tail_mode))
+			end
+			on_done(why)
+		end))
+	if not ok then
+		on_done("spawn failed (" .. tail(tostring(spawn_err), tail_mode) .. ")")
+	end
+end
+function Helpers._filter_tiers(tiers, allowed)
+	if not allowed then return tiers end
+	local set = {}
+	for _, n in ipairs(allowed) do set[n] = true end
+	local out = {}
+	for _, t in ipairs(tiers) do
+		if set[t.name] then out[#out + 1] = t end
+	end
+	return out
+end
+local function run_tiers(tiers, label, runtime_opts, done)
+	runtime_opts = runtime_opts or {}
+	local errors = {}
+	local function run(i)
+		local tier = tiers[i]
+		if not tier then
+			return done(string.format("all %s failed:\n  %s", label, table.concat(errors, "\n  ")))
+		end
+		local reported = false
+		local function record_failure_and_advance(err)
+			errors[#errors + 1] = tier.name .. ": " .. err
+			if runtime_opts.on_fail then runtime_opts.on_fail() end
+			run(i + 1)
+		end
+		local function on_done(err)
+			if reported then return end
+			reported = true
+			if err ~= nil then return record_failure_and_advance(err) end
+			if runtime_opts.finish then
+				local ok, ferr = pcall(runtime_opts.finish)
+				if not ok then
+					return record_failure_and_advance(
+						"finish() failed: " .. tail(tostring(ferr), { prefer_traceback = true }))
+				end
+				return
+			end
+			done(nil)
+		end
+		local skip = tier.start(on_done)
+		if skip then
+			reported = true
+			record_failure_and_advance("skipped (" .. skip .. ")")
+		end
+	end
+	vim.schedule(function() run(1) end)
+end
 function Helpers.download_from_url(url, opts, cb)
 	local DEFAULT_USER_AGENT = "nvim-download.lua (+https://github.com/QTimos/vim-nvim-config)"
-	local PY_SCRIPT = [[
+	local PY_SCRIPT = dedent([[
     import sys, json, urllib.request, urllib.error
     url, out, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
     headers = dict(json.load(sys.stdin))
@@ -551,14 +702,7 @@ function Helpers.download_from_url(url, opts, cb)
             if not chunk:
                 break
             f.write(chunk)
-	]]
-	PY_SCRIPT = ("\n" .. PY_SCRIPT):gsub("\n    ", "\n"):sub(2)
-	local function tail(s)
-		s = vim.trim(s or "")
-		local lines = vim.split(s, "\n", { plain = true, trimempty = true })
-		local line = (s:find("Traceback", 1, true) and lines[#lines]) or lines[1] or ""
-		return #line > 300 and (line:sub(1, 300) .. "...") or line
-	end
+	]])
 	if type(cb) ~= "function" then
 		error("download_from_url: cb must be a function", 2)
 	end
@@ -585,7 +729,11 @@ function Helpers.download_from_url(url, opts, cb)
 	local function fail_async(msg)
 		vim.schedule(function() done(msg) end)
 	end
-	if type(url) ~= "string" or not url:lower():match("^https://") then
+	local allow_http = opts.allow_loopback_http == true
+		or (opts.allow_loopback_http == nil and Helpers.allow_loopback_http == true)
+	local is_loopback_http = type(url) == "string"
+		and (url:lower():match("^http://127%.0%.0%.1[:/]") ~= nil or url:lower():match("^http://localhost[:/]") ~= nil)
+	if type(url) ~= "string" or not (url:lower():match("^https://") or (allow_http and is_loopback_http)) then
 		return fail_async("only https:// URLs are supported: " .. tostring(url))
 	end
 	local headers = opts.headers or {}
@@ -665,7 +813,7 @@ function Helpers.download_from_url(url, opts, cb)
 		end
 		if need_full then
 			local ok, actual = pcall(vim.fn.sha256, data)
-			if not ok then
+			if not ok or type(actual) ~= "string" then
 				return "cannot verify checksum: vim.fn.sha256() is unavailable in this Neovim build"
 			end
 			if actual:lower() ~= opts.verify.sha256:lower() then
@@ -692,29 +840,12 @@ function Helpers.download_from_url(url, opts, cb)
 	end
 	local tiers = {}
 	local function add(name, start) tiers[#tiers + 1] = { name = name, start = start } end
-	local function run_process(cmd, stdin, on_done)
-		local ok, spawn_err = pcall(vim.system, cmd,
-			{ text = true, stdin = stdin, timeout = timeout_ms + 1000 },
-			vim.schedule_wrap(function(res)
-				if res.code == 0 then return on_done(nil) end
-				local why
-				if res.code == nil or (res.signal or 0) ~= 0 then
-					why = "timed out"
-				else
-					why = string.format("exit %d: %s", res.code, tail(res.stderr))
-				end
-				on_done(why)
-			end))
-		if not ok then
-			on_done("spawn failed (" .. tail(tostring(spawn_err)) .. ")")
-		end
-	end
 	add("curl", function(on_done)
 		local bin = vim.fn.exepath("curl")
 		if bin == "" then return "not found" end
 		local cmd = {
 			bin, "-fsSL",
-			"--proto", "=https", "--proto-redir", "=https",
+			"--proto", (allow_http and is_loopback_http) and "=https,http" or "=https", "--proto-redir", "=https",
 			"--connect-timeout", tostring(math.min(15, secs)),
 			"--max-time", tostring(secs),
 		}
@@ -722,115 +853,718 @@ function Helpers.download_from_url(url, opts, cb)
 			vim.list_extend(cmd, { "-H", h[1] .. ": " .. h[2] })
 		end
 		vim.list_extend(cmd, { "-o", part_path, url })
-		run_process(cmd, nil, on_done)
+		run_process(cmd, { timeout_ms = timeout_ms + 1000 }, on_done)
 	end)
 	add("wget", function(on_done)
 		local bin = vim.fn.exepath("wget")
 		if bin == "" then return "not found" end
 		local cmd = { bin, "-q", "-T", tostring(secs) }
+		if not (allow_http and is_loopback_http) then
+			cmd[#cmd + 1] = "--https-only"
+		end
 		for _, h in ipairs(hdr) do
 			vim.list_extend(cmd, { "--header", h[1] .. ": " .. h[2] })
 		end
 		vim.list_extend(cmd, { "-O", part_path, url })
-		run_process(cmd, nil, on_done)
+		run_process(cmd, { timeout_ms = timeout_ms + 1000 }, on_done)
 	end)
 	add("fetch", function(on_done)
 		local bin = vim.fn.exepath("fetch")
 		if bin == "" then return "not found" end
 		if #hdr > 0 then return "cannot send custom headers" end
-		run_process({ bin, "-q", "-T", tostring(secs), "-o", part_path, url }, nil, on_done)
+		run_process({ bin, "-q", "-T", tostring(secs), "-o", part_path, url },
+			{ timeout_ms = timeout_ms + 1000 }, on_done)
 	end)
 	if vim.fn.has("win32") == 1 then
 		add("powershell", function(on_done)
 			local bin = vim.fn.exepath("powershell.exe")
 			if bin == "" then bin = vim.fn.exepath("pwsh") end
 			if bin == "" then return "not found" end
-			local function q(s) return "'" .. (tostring(s):gsub("'", "''")) .. "'" end
 			local parts = {
 				"$ErrorActionPreference='Stop'",
 				"$ProgressPreference='SilentlyContinue'",
 				"try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12}catch{}",
 				"$h=@{}",
 			}
+			local ua = ""
 			for _, h in ipairs(hdr) do
-				parts[#parts + 1] = string.format("$h[%s]=%s", q(h[1]), q(h[2]))
+				if h[1]:lower() == "user-agent" then
+					ua = " -UserAgent " .. ps_quote(h[2])
+				else
+					parts[#parts + 1] = string.format("$h[%s]=%s", ps_quote(h[1]), ps_quote(h[2]))
+				end
 			end
 			parts[#parts + 1] = string.format(
-				"Invoke-WebRequest -Uri %s -Headers $h -OutFile %s -UseBasicParsing -TimeoutSec %d",
-				q(url), q(part_path), secs)
-			run_process({ bin, "-NoProfile", "-NonInteractive", "-Command", table.concat(parts, ";") }, nil, on_done)
+				"Invoke-WebRequest -Uri %s -Headers $h%s -OutFile %s -UseBasicParsing -TimeoutSec %d",
+				ps_quote(url), ua, ps_quote(part_path), secs)
+			run_process({ bin, "-NoProfile", "-NonInteractive", "-Command", table.concat(parts, ";") },
+				{ timeout_ms = timeout_ms + 1000 }, on_done)
 		end)
 	end
 	add("python", function(on_done)
-		local bin = vim.fn.exepath("python3")
-		if bin == "" then bin = vim.fn.exepath("python") end
-		if bin == "" then return "not found" end
-		run_process({ bin, "-c", PY_SCRIPT, url, part_path, tostring(secs) }, vim.json.encode(hdr), on_done)
+		local bin = Helpers.find_python()
+		if not bin then return "not found" end
+		run_process({ bin, "-c", PY_SCRIPT, url, part_path, tostring(secs) },
+			{ timeout_ms = timeout_ms + 1000, stdin = vim.json.encode(hdr) }, on_done)
 	end)
 	add("vim.net.request", function(on_done)
 		if not (vim.net and vim.net.request) then return "not available" end
+		if opts.headers and next(opts.headers) ~= nil then return "cannot send custom headers" end
 		local settled = false
 		local function finish_once(err)
 			if settled then return end
 			settled = true
 			on_done(err)
 		end
-		local ok, job_or_err = pcall(vim.net.request, "GET", url, {
+		local ok, job_or_err = pcall(vim.net.request, url, {
 			headers = native_headers,
 			outpath = part_path,
 		}, vim.schedule_wrap(function(err, res)
 			if err then
 				finish_once(string.format("status %s: %s", res and res.status or "?", tostring(err)))
+			elseif res and type(res.status) == "number" and res.status >= 400 then
+				finish_once(string.format("status %d", res.status))
 			else
 				finish_once(nil)
 			end
 		end))
-		if not ok then return "spawn failed (" .. tail(tostring(job_or_err)) .. ")" end
+		if not ok then return "spawn failed (" .. tail(tostring(job_or_err), { prefer_traceback = true }) .. ")" end
 		local job = job_or_err
 		local timer = vim.uv.new_timer()
 		if timer then
 			timer:start(timeout_ms, 0, vim.schedule_wrap(function()
 				pcall(function() timer:stop(); timer:close() end)
 				if not settled then
-					pcall(function() job:close() end)
+					pcall(function() if job and job.close then job:close() end end)
 					finish_once("timed out")
 				end
 			end))
 		end
 	end)
-	local errors = {}
-	local function run(i)
+	tiers = Helpers._filter_tiers(tiers, opts.tiers)
+	run_tiers(tiers, "downloaders", {
+		finish = finish,
+		on_fail = function() pcall(vim.uv.fs_unlink, part_path) end,
+	}, done)
+end
+function Helpers.extract_archive(archive_path, dest_dir, opts, cb)
+	if type(cb) ~= "function" then
+		error("extract_archive: cb must be a function", 2)
+	end
+	opts = opts or {}
+	local called = false
+	local function done(err)
 		if called then return end
-		local tier = tiers[i]
-		if not tier then
-			return done("all downloaders failed:\n  " .. table.concat(errors, "\n  "))
+		called = true
+		cb(err)
+	end
+	local function fail_async(msg)
+		vim.schedule(function() done(msg) end)
+	end
+	if vim.fn.filereadable(archive_path) == 0 then
+		return fail_async("archive not found: " .. archive_path)
+	end
+	local function detect_format(path)
+		local lower = path:lower()
+		local patterns = {
+			{ "%.tar%.gz$", "tar.gz" }, { "%.tgz$", "tar.gz" },
+			{ "%.tar%.xz$", "tar.xz" }, { "%.txz$", "tar.xz" },
+			{ "%.tar%.bz2$", "tar.bz2" }, { "%.tbz2?$", "tar.bz2" },
+			{ "%.tar$", "tar" },
+			{ "%.zip$", "zip" },
+			{ "%.gz$", "gz" }, { "%.xz$", "xz" }, { "%.bz2$", "bz2" },
+		}
+		for _, p in ipairs(patterns) do
+			if lower:match(p[1]) then return p[2] end
 		end
-		local reported = false
-		local function on_done(err)
-			if reported then return end
-			reported = true
-			if err == nil then
-				local ok, ferr = pcall(finish)
-				if not ok then
-					errors[#errors + 1] = tier.name .. ": finish() failed: " .. tail(tostring(ferr))
-					pcall(vim.uv.fs_unlink, part_path)
-					return run(i + 1)
-				end
-				return
+		return nil
+	end
+	local format = opts.format or detect_format(archive_path)
+	if not format then
+		return fail_async("cannot determine archive format for: " .. archive_path)
+	end
+	pcall(vim.fn.mkdir, dest_dir, "p")
+	if vim.fn.isdirectory(dest_dir) == 0 then
+		return fail_async("cannot create destination directory: " .. dest_dir)
+	end
+	local timeout_ms = opts.timeout or 60000
+	local PY_EXTRACT = dedent([[
+    import sys, os, zipfile, tarfile, gzip, bz2, lzma, shutil
+    src, dest, fmt = sys.argv[1], sys.argv[2], sys.argv[3]
+    os.makedirs(dest, exist_ok=True)
+    dest_real = os.path.realpath(dest)
+
+    def safe_target(name):
+        target = os.path.realpath(os.path.join(dest, name))
+        if target != dest_real and not target.startswith(dest_real + os.sep):
+            raise SystemExit("refusing to extract outside destination: " + name)
+
+    if fmt == "zip":
+        with zipfile.ZipFile(src) as z:
+            for info in z.infolist():
+                safe_target(info.filename)
+            z.extractall(dest)
+            for info in z.infolist():
+                mode = (info.external_attr >> 16) & 0o777
+                if mode and not info.is_dir() and os.name != "nt":
+                    os.chmod(os.path.join(dest, info.filename), mode)
+    elif fmt in ("tar", "tar.gz", "tar.xz", "tar.bz2"):
+        with tarfile.open(src, "r:*") as t:
+            for member in t.getmembers():
+                safe_target(member.name)
+            try:
+                t.extractall(dest, filter="data")
+            except TypeError:
+                t.extractall(dest)
+    elif fmt in ("gz", "xz", "bz2"):
+        opener = {"gz": gzip.open, "xz": lzma.open, "bz2": bz2.open}[fmt]
+        base = os.path.basename(src)
+        for suf in (".gz", ".xz", ".bz2"):
+            if base.lower().endswith(suf):
+                base = base[: -len(suf)]
+                break
+        out_path = os.path.join(dest, base or "output")
+        with opener(src, "rb") as fin, open(out_path, "wb") as fout:
+            shutil.copyfileobj(fin, fout)
+    else:
+        raise SystemExit("unsupported format: " + fmt)
+	]])
+	local tiers = {}
+	local function add(name, start) tiers[#tiers + 1] = { name = name, start = start } end
+	local run_opts = { timeout_ms = timeout_ms, tail_mode = "last" }
+	local COMPRESSORS = { gz = "gzip", xz = "xz", bz2 = "bzip2" }
+	local function run_seq(cmds, cleanup, on_done)
+		local function step(i)
+			if i > #cmds then
+				cleanup()
+				return on_done(nil)
 			end
-			errors[#errors + 1] = tier.name .. ": " .. err
-			pcall(vim.uv.fs_unlink, part_path)
-			run(i + 1)
+			run_process(cmds[i], run_opts, function(err)
+				if err then
+					cleanup()
+					return on_done(err)
+				end
+				step(i + 1)
+			end)
 		end
-		local skip = tier.start(on_done)
-		if skip then
-			errors[#errors + 1] = tier.name .. ": skipped (" .. skip .. ")"
-			run(i + 1)
+		step(1)
+	end
+	if format == "zip" then
+		add("unzip", function(on_done)
+			local bin = vim.fn.exepath("unzip")
+			if bin == "" then return "not found" end
+			run_process({ bin, "-o", "-q", archive_path, "-d", dest_dir }, run_opts, on_done)
+		end)
+		add("tar", function(on_done)
+			local bin = vim.fn.exepath("tar")
+			if bin == "" then return "not found" end
+			run_process({ bin, "-xf", archive_path, "-C", dest_dir }, run_opts, on_done)
+		end)
+		if vim.fn.has("win32") == 1 then
+			add("powershell", function(on_done)
+				local bin = vim.fn.exepath("powershell.exe")
+				if bin == "" then bin = vim.fn.exepath("pwsh") end
+				if bin == "" then return "not found" end
+				local cmd = string.format(
+					"$ErrorActionPreference='Stop'; Expand-Archive -Path %s -DestinationPath %s -Force",
+					ps_quote(archive_path), ps_quote(dest_dir))
+				run_process({ bin, "-NoProfile", "-NonInteractive", "-Command", cmd }, run_opts, on_done)
+			end)
+		end
+	elseif format:match("^tar") then
+		add("tar", function(on_done)
+			local bin = vim.fn.exepath("tar")
+			if bin == "" then return "not found" end
+			run_process({ bin, "-xf", archive_path, "-C", dest_dir }, run_opts, on_done)
+		end)
+		local comp = format:match("^tar%.(%w+)$")
+		if comp and COMPRESSORS[comp] then
+			add(COMPRESSORS[comp] .. "+tar", function(on_done)
+				local tool = vim.fn.exepath(COMPRESSORS[comp])
+				local tar = vim.fn.exepath("tar")
+				if tool == "" or tar == "" then return "not found" end
+				local tmp = Helpers.join_path(dest_dir, "__extract_tmp.tar." .. comp)
+				local tmp_tar = Helpers.join_path(dest_dir, "__extract_tmp.tar")
+				local ok_cp, cp_err = vim.uv.fs_copyfile(archive_path, tmp)
+				if not ok_cp then return "cannot stage archive: " .. tostring(cp_err) end
+				run_seq({
+					{ tool, "-d", "-f", tmp },
+					{ tar, "-xf", tmp_tar, "-C", dest_dir },
+				}, function()
+					pcall(vim.uv.fs_unlink, tmp)
+					pcall(vim.uv.fs_unlink, tmp_tar)
+				end, on_done)
+			end)
+		end
+	elseif COMPRESSORS[format] then
+		add(COMPRESSORS[format], function(on_done)
+			local tool = vim.fn.exepath(COMPRESSORS[format])
+			if tool == "" then return "not found" end
+			local base = vim.fs.basename(archive_path):gsub("%." .. format .. "$", "")
+			if base == "" then base = "output" end
+			local tmp = Helpers.join_path(dest_dir, base .. "." .. format)
+			pcall(vim.uv.fs_unlink, Helpers.join_path(dest_dir, base))
+			local ok_cp, cp_err = vim.uv.fs_copyfile(archive_path, tmp)
+			if not ok_cp then return "cannot stage archive: " .. tostring(cp_err) end
+			run_seq({ { tool, "-d", "-f", tmp } }, function() pcall(vim.uv.fs_unlink, tmp) end, on_done)
+		end)
+	end
+	add("python", function(on_done)
+		local bin = Helpers.find_python()
+		if not bin then return "not found" end
+		run_process({ bin, "-c", PY_EXTRACT, archive_path, dest_dir, format }, run_opts, on_done)
+	end)
+	tiers = Helpers._filter_tiers(tiers, opts.tiers)
+	run_tiers(tiers, "extractors", nil, done)
+end
+function Helpers.path_sep()
+	return is_windows_host() and ";" or ":"
+end
+function Helpers.is_regular_file(path)
+	local st = Helpers.stat(path)
+	return st ~= nil and st.type == "file"
+end
+function Helpers.is_executable_file(path)
+	if type(path) ~= "string" or path == "" then
+		return false
+	end
+	local norm = Helpers.norm_path(path)
+	local st = Helpers.stat(norm)
+	if not st or st.type ~= "file" or (st.size and st.size == 0) then
+		return false
+	end
+	if vim.fn.executable(norm) == 1 then
+		return true
+	end
+	if not is_windows_host() and st.mode then
+		local owner_exec = math.floor(st.mode / 64) % 2 == 1
+		local group_exec = math.floor(st.mode / 8) % 2 == 1
+		local other_exec = st.mode % 2 == 1
+		return owner_exec or group_exec or other_exec
+	end
+	return false
+end
+function Helpers.get_bin_dir()
+	local bin_dir = Helpers.norm_path(Helpers.BinDir or Helpers.join_path(vim.fn.stdpath("config"), "bin"))
+	Helpers.mkdir_p(bin_dir)
+	return bin_dir
+end
+function Helpers.path_has(path_str, dir, opts)
+	opts = opts or {}
+	local sep = opts.sep or Helpers.path_sep()
+	local ci = opts.case_insensitive
+	if ci == nil then ci = is_windows_host() end
+	local want = Helpers.norm_path(dir)
+	if ci then want = want:lower() end
+	for _, entry in ipairs(Helpers.split(path_str or "", sep)) do
+		if entry ~= "" then
+			local e = Helpers.norm_path(entry)
+			if ci then e = e:lower() end
+			if e == want then return true end
 		end
 	end
-	vim.schedule(function() run(1) end)
+	return false
+end
+function Helpers.ensure_on_path(dir)
+	local current = vim.env.PATH or ""
+	if Helpers.path_has(current, dir) then
+		return false
+	end
+	local d = Helpers.norm_path(dir)
+	local sep = Helpers.path_sep()
+	vim.env.PATH = (current == "") and d or (d .. sep .. current)
+	return true
+end
+function Helpers.env_prepend_path(dir)
+	local key = "PATH"
+	local current = ""
+	for k, v in pairs(vim.fn.environ()) do
+		if k:lower() == "path" then
+			key, current = k, v
+			break
+		end
+	end
+	local d = Helpers.norm_path(dir)
+	return { [key] = (current == "") and d or (d .. Helpers.path_sep() .. current) }
+end
+function Helpers.find_in_tree(dir, name, depth)
+	depth = depth or 0
+	if depth > 8 then
+		return nil
+	end
+	local direct = Helpers.join_path(dir, name)
+	if Helpers.is_regular_file(direct) then
+		return direct
+	end
+	local in_bin = Helpers.join_path(dir, "bin", name)
+	if Helpers.is_regular_file(in_bin) then
+		return in_bin
+	end
+	local req = vim.uv.fs_scandir(dir)
+	if not req then
+		return nil
+	end
+	while true do
+		local entry, entry_type = vim.uv.fs_scandir_next(req)
+		if not entry then
+			break
+		end
+		if entry:sub(1, 1) ~= "." and entry_type ~= "link" and entry_type ~= "file" then
+			local child = Helpers.join_path(dir, entry)
+			if entry_type == "directory" or Helpers.is_dir(child) then
+				local found = Helpers.find_in_tree(child, name, depth + 1)
+				if found then
+					return found
+				end
+			end
+		end
+	end
+	return nil
+end
+function Helpers.find_single_subdir(root)
+	local req = vim.uv.fs_scandir(root)
+	if not req then
+		return root
+	end
+	local subdirs = {}
+	while true do
+		local name, entry_type = vim.uv.fs_scandir_next(req)
+		if not name then
+			break
+		end
+		if name:sub(1, 1) ~= "." then
+			local child = Helpers.join_path(root, name)
+			if entry_type == "directory" or Helpers.is_dir(child) then
+				subdirs[#subdirs + 1] = child
+			else
+				return root
+			end
+		end
+	end
+	return #subdirs == 1 and subdirs[1] or root
+end
+local function move_contents(src_dir, dst_dir)
+	local ok_mk, mk_err = Helpers.mkdir_p(dst_dir)
+	if not ok_mk then
+		return false, mk_err
+	end
+	local req = vim.uv.fs_scandir(src_dir)
+	if not req then
+		return false, "Cannot scan " .. src_dir
+	end
+	while true do
+		local name, entry_type = vim.uv.fs_scandir_next(req)
+		if not name then
+			break
+		end
+		local s = Helpers.join_path(src_dir, name)
+		local d = Helpers.join_path(dst_dir, name)
+		if entry_type == "link" then
+			pcall(vim.uv.fs_unlink, d)
+			local ok_ren = vim.uv.fs_rename(s, d)
+			if not ok_ren then
+				local target = vim.uv.fs_readlink(s)
+				local ok_ln = target and vim.uv.fs_symlink(target, d)
+				if not ok_ln then
+					return false, "Cannot move symlink " .. s
+				end
+				pcall(vim.uv.fs_unlink, s)
+			end
+		elseif entry_type == "directory" then
+			local ok, err = move_contents(s, d)
+			if not ok then
+				return false, err
+			end
+		else
+			pcall(vim.uv.fs_unlink, d)
+			local ok_ren = vim.uv.fs_rename(s, d)
+			if not ok_ren then
+				local ok_cp, cp_err = vim.uv.fs_copyfile(s, d)
+				if not ok_cp then
+					return false, cp_err
+				end
+				pcall(vim.uv.fs_unlink, s)
+			end
+		end
+	end
+	return true
+end
+function Helpers.move_tree(src, dst)
+	Helpers.rm_rf(dst)
+	local parent = Helpers.norm_path(vim.fs.dirname(Helpers.norm_path(dst)))
+	if parent ~= "" then
+		Helpers.mkdir_p(parent)
+	end
+	if vim.uv.fs_rename(src, dst) then
+		return true
+	end
+	return move_contents(src, dst)
+end
+local ARCH_ALIASES = {
+	x86_64 = "x86_64", ["x86-64"] = "x86_64", amd64 = "x86_64", x64 = "x86_64",
+	arm64 = "arm64", aarch64 = "arm64",
+	x86 = "x86", i386 = "x86", i486 = "x86", i586 = "x86", i686 = "x86", ia32 = "x86",
+	arm = "arm", ppc64 = "ppc64", ppc64le = "ppc64le", riscv64 = "riscv64", s390x = "s390x",
+}
+function Helpers.normalize_arch(raw)
+	if type(raw) ~= "string" then return nil end
+	return ARCH_ALIASES[raw:lower()]
+end
+function Helpers.detect_libc(root)
+	root = root or ""
+	local function any(patterns)
+		for _, pat in ipairs(patterns) do
+			if vim.fn.glob(root .. pat) ~= "" then return true end
+		end
+		return false
+	end
+	local has_musl = any({ "/lib/ld-musl-*", "/usr/lib/ld-musl-*", "/lib64/ld-musl-*" })
+	local has_glibc = any({
+		"/lib64/ld-linux-*", "/lib/ld-linux-*", "/usr/lib64/ld-linux-*", "/usr/lib/ld-linux-*",
+		"/lib/*-linux-gnu/ld-linux-*", "/lib/*-linux-gnu/libc.so.6", "/lib64/libc.so.6",
+	})
+	if has_musl and not has_glibc then return "musl" end
+	return "glibc"
+end
+local libc_cache
+function Helpers.get_platform(override)
+	override = override or {}
+	local os_name, arch_name, info = Helpers.get_os()
+	local os_ = override.os or os_name
+	local raw = override.arch or (info and info.host_arch) or arch_name
+	local p = {
+		os = os_,
+		raw_arch = raw,
+		arch = Helpers.normalize_arch(raw),
+		is_win = os_ == "Windows",
+		is_mac = os_ == "Mac",
+		is_linux = os_ == "Linux",
+		is_bsd = os_ == "BSD",
+	}
+	p.exe = p.is_win and ".exe" or ""
+	if p.is_linux then
+		p.libc = override.libc
+		if not p.libc then
+			if not libc_cache then libc_cache = Helpers.detect_libc() end
+			p.libc = libc_cache
+		end
+	end
+	if p.is_bsd then
+		p.bsd = override.bsd
+		if not p.bsd then
+			local ok_u, uname = pcall(vim.uv.os_uname)
+			local sysname = (ok_u and uname and uname.sysname or ""):lower()
+			if sysname:find("openbsd", 1, true) then p.bsd = "openbsd"
+			elseif sysname:find("netbsd", 1, true) then p.bsd = "netbsd"
+			else p.bsd = "freebsd" end
+		end
+	end
+	return p
+end
+function Helpers.verify_binary(exe, args, opts, cb)
+	opts = opts or {}
+	local cmd = { exe }
+	vim.list_extend(cmd, args or { "--version" })
+	local ok, err = pcall(vim.system, cmd, { text = true, timeout = opts.timeout or 15000 },
+		vim.schedule_wrap(function(res)
+			local out = (res.stdout or "") .. (res.stderr or "")
+			if res.code ~= 0 then
+				cb(false, string.format("exit %s: %s", tostring(res.code), vim.trim(out):sub(1, 300)))
+			elseif opts.expect and not Helpers.contains(out, opts.expect) then
+				cb(false, "unexpected output: " .. vim.trim(out):sub(1, 300))
+			else
+				cb(true, vim.trim(out):sub(1, 300))
+			end
+		end))
+	if not ok then
+		vim.schedule(function()
+			cb(false, "cannot execute (wrong architecture/libc?): " .. tostring(err))
+		end)
+	end
+end
+local function is_python_stub(path)
+	return is_windows_host() and path:lower():find("windowsapps", 1, true) ~= nil
+end
+local python_cache = {}
+function Helpers.find_python(opts)
+	opts = opts or {}
+	local candidates = opts.candidates
+		or (is_windows_host() and { "python", "python3" } or { "python3", "python" })
+	local key = table.concat(candidates, "|") .. "@" .. (vim.env.PATH or "")
+	if not opts.fresh and python_cache[key] ~= nil then
+		return python_cache[key] or nil
+	end
+	local found = nil
+	for _, name in ipairs(candidates) do
+		local exe = vim.fn.exepath(name)
+		if exe ~= "" and not is_python_stub(exe) then
+			local ok, res = pcall(function()
+				return vim.system({ exe, "-c", "import sys; sys.stdout.write('ok')" }, { text = true, timeout = 5000 }):wait(6000)
+			end)
+			if ok and res and res.code == 0 and res.stdout == "ok" then
+				found = exe
+				break
+			end
+		end
+	end
+	python_cache[key] = found or false
+	return found
+end
+function Helpers.find_c_compiler(platform, opts)
+	opts = opts or {}
+	local os_name = type(platform) == "table" and platform.os or platform or Helpers.get_os()
+	local candidates = opts.candidates
+		or (os_name == "Windows" and { "gcc", "clang", "cc", "cl" } or { "cc", "gcc", "clang" })
+	for _, name in ipairs(candidates) do
+		local exe = vim.fn.exepath(name)
+		if exe ~= "" and vim.fn.executable(exe) == 1 then
+			local usable = true
+			if name ~= "cl" and opts.verify ~= false then
+				local ok, res = pcall(function()
+					return vim.system({ exe, "--version" }, { text = true, timeout = 5000 }):wait(6000)
+				end)
+				usable = ok and res ~= nil and res.code == 0
+			end
+			if usable then
+				return Helpers.norm_path(exe), name
+			end
+		end
+	end
+	return nil, nil
+end
+local EMBEDDED_ASSET_LIMIT = 30
+function Helpers.github_asset_is_safe(asset)
+	return type(asset) == "table"
+		and type(asset.name) == "string"
+		and asset.name:match("^[%w%._%-]+$") ~= nil
+		and asset.name:find("..", 1, true) == nil
+		and type(asset.browser_download_url) == "string"
+		and asset.browser_download_url:sub(1, #Helpers.GITHUB_DL) == Helpers.GITHUB_DL
+end
+function Helpers.pick_best_asset(assets, rank_fn)
+	local best, best_rank
+	if type(assets) ~= "table" then return nil end
+	for _, asset in ipairs(assets) do
+		if Helpers.github_asset_is_safe(asset) then
+			local ok, r = pcall(rank_fn, asset.name)
+			if ok and type(r) == "number" and (not best_rank or r < best_rank) then
+				best, best_rank = asset, r
+			end
+		end
+	end
+	return best
+end
+function Helpers.github_api_get(url, cb)
+	Helpers.download_from_url(url, {
+		headers = {
+			Accept = "application/vnd.github+json",
+			["User-Agent"] = "Neovim-Bootstrap",
+		},
+		timeout = 30000,
+		allow_loopback_http = Helpers.allow_loopback_http,
+	}, vim.schedule_wrap(function(dl_err, body)
+		if dl_err then
+			local hint = ""
+			if tostring(dl_err):find("40[39]") or tostring(dl_err):find("429") then
+				hint = " (GitHub API rate limit? unauthenticated requests are limited to 60/hour per IP)"
+			end
+			cb(nil, tostring(dl_err) .. hint)
+			return
+		end
+		local ok_json, data = pcall(vim.json.decode, body or "")
+		if not ok_json or type(data) ~= "table" then
+			cb(nil, "Invalid JSON metadata from GitHub")
+			return
+		end
+		cb(data, nil)
+	end))
+end
+function Helpers.github_find_asset(opts, cb)
+	local fetch = opts.fetch or Helpers.github_api_get
+	local per_query = opts.per_query or 4
+	local per_page = opts.assets_per_page or 100
+	local max_pages = opts.max_asset_pages or 5
+	local source_idx, last_err, any_ok = 0, nil, false
+	local next_source
+	local function page_assets(rel, page, done_page)
+		local url = string.format("%s?per_page=%d&page=%d", rel.assets_url, per_page, page)
+		fetch(url, function(list, err)
+			if type(list) ~= "table" then
+				last_err = err
+				done_page(nil)
+				return
+			end
+			local found = Helpers.pick_best_asset(list, opts.rank)
+			if found then
+				done_page(found)
+			elseif #list >= per_page and page < max_pages then
+				page_assets(rel, page + 1, done_page)
+			else
+				done_page(nil)
+			end
+		end)
+	end
+	local function try_release(releases, idx)
+		if idx > #releases then
+			next_source()
+			return
+		end
+		local rel = releases[idx]
+		if type(rel) ~= "table" or rel.draft == true or type(rel.assets) ~= "table" then
+			try_release(releases, idx + 1)
+			return
+		end
+		local found = Helpers.pick_best_asset(rel.assets, opts.rank)
+		if found then
+			cb(found)
+			return
+		end
+		if #rel.assets >= EMBEDDED_ASSET_LIMIT
+			and type(rel.assets_url) == "string"
+			and rel.assets_url:sub(1, #Helpers.GITHUB_API) == Helpers.GITHUB_API
+		then
+			page_assets(rel, 1, function(paged)
+				if paged then
+					cb(paged)
+				else
+					try_release(releases, idx + 1)
+				end
+			end)
+			return
+		end
+		try_release(releases, idx + 1)
+	end
+	next_source = function()
+		source_idx = source_idx + 1
+		local repo = opts.repos[source_idx]
+		if not repo then
+			if any_ok or not last_err then
+				cb(nil, opts.not_found or ("No matching release asset in " .. table.concat(opts.repos, ", ") .. " for this OS/arch"))
+			else
+				cb(nil, last_err)
+			end
+			return
+		end
+		local url = opts.latest
+			and string.format("%srepos/%s/releases/latest", Helpers.GITHUB_API, repo)
+			or string.format("%srepos/%s/releases?per_page=%d", Helpers.GITHUB_API, repo, per_query)
+		fetch(url, function(data, err)
+			if type(data) ~= "table" then
+				last_err = err
+				next_source()
+				return
+			end
+			any_ok = true
+			if data.assets then
+				data = { data }
+			end
+			try_release(data, 1)
+		end)
+	end
+	next_source()
 end
 _G.Helpers = Helpers
+-- @#
 
 
 -- Getting the os and architecture
@@ -857,56 +1591,65 @@ local SYS = {
 	dir_sep   = is_win and "\\" or "/",
 }
 _G.SYS = SYS
+-- @#
 
 
 -- Bin directory for all external tools
-BinDir = vim.fn.stdpath("config").."/bin"
+local BinDir = Helpers.norm_path(vim.fn.stdpath("config") .. "/bin")
+Helpers.mkdir_p(BinDir)
+_G.BinDir = BinDir
+-- @#
 
 
+-- Vim Globals and Options
+local Options = {}
+function Options.setup()
+	vim.g.mapleader = " "
+	vim.g.localleader = " "
+	vim.g.markdown_syntax_conceal = 1
+	vim.g.netrw_list_hide = '^\\.\\.\\=/\\=$,^\\..*'
+	vim.g.netrw_hide = 0
+	vim.g.netrw_sizestyle = "b"
+	vim.g.netrw_timefmt = "%Y-%m-%d %H:%Options:%S"
 
+	-- General settings
+	vim.opt.modelines = 0
+	vim.opt.number = true
+	vim.opt.relativenumber = true
+	vim.opt.swapfile = false
+	vim.opt.showcmd = true
+	vim.opt.mouse = "a"
+	vim.opt.pumheight = 10
+	vim.opt.cmdheight = 1
+	vim.opt.termguicolors = true
+	vim.opt.showmode = true
+	vim.opt.updatetime = 100
+	vim.opt.timeoutlen = 300
+	vim.opt.undofile = true
 
+	-- Folds & indentation
+	vim.opt.tabstop = 4
+	vim.opt.shiftwidth = 4
+	vim.opt.softtabstop = 4
+	vim.opt.foldmethod = "syntax"
+	vim.opt.foldlevelstart = 99
+	vim.opt.foldcolumn = "1"
+	vim.opt.cursorline = true
+	vim.opt.colorcolumn = "80"
+	vim.opt.list = true
+	vim.opt.listchars = { tab = "»-", trail = "·", extends = "›", precedes = "‹" }
 
+	-- Colorscheme settings
+	vim.highlight.priorities.semantic_tokens = 0
+end
+Options.setup()
+-- @#
 
-vim.g.mapleader = " "
-vim.g.localleader = " "
-vim.g.markdown_syntax_conceal = 1
-vim.g.netrw_list_hide = '^\\.\\.\\=/\\=$,^\\..*'
-vim.g.netrw_hide = 0
-vim.g.netrw_sizestyle = "b"
-vim.g.netrw_timefmt = "%Y-%m-%d %H:%M:%S"
-
--- General settings
-vim.opt.modelines = 0
-vim.opt.number = true
-vim.opt.relativenumber = true
-vim.opt.swapfile = false
-vim.opt.showcmd = true
-vim.opt.mouse = "a"
-vim.opt.pumheight = 10
-vim.opt.cmdheight = 1
-vim.opt.termguicolors = true
-vim.opt.showmode = true
-vim.opt.updatetime = 100
-vim.opt.timeoutlen = 300
-vim.opt.undofile = true
-
--- Folds & indentation
-vim.opt.tabstop = 4
-vim.opt.shiftwidth = 4
-vim.opt.softtabstop = 4
-vim.opt.foldmethod = "syntax"
-vim.opt.foldlevelstart = 99
-vim.opt.foldcolumn = "1"
-vim.opt.cursorline = true
-vim.opt.colorcolumn = "80"
-vim.opt.list = true
-vim.opt.listchars = { tab = "»-", trail = "·", extends = "›", precedes = "‹" }
 
 -- Colorscheme- Midnight Nexus
-vim.highlight.priorities.semantic_tokens = 0
-function MidnightNexus()
-	local highlight = vim.api.nvim_set_hl
-	local colors = {
+local MidnightNexus= {
+	highlight = vim.api.nvim_set_hl,
+	colors = {
 		bg = "#0F111A",
 		bg_alt = "#171B26",
 		bg_dark = "#0A0C14",
@@ -923,282 +1666,287 @@ function MidnightNexus()
 		pink = "#F5C2E7",
 		selection = "#2A3A5A",
 	}
+}
+function MidnightNexus.color_scheme()
 	vim.cmd("highlight clear")
-	vim.cmd("syntax reset")
+	if vim.fn.exists("syntax_on") then
+		vim.cmd("syntax reset")
+	end
 	vim.o.termguicolors = true
 	vim.g.colors_name = "midnightnexus"
 
 	-- Terminal
-	vim.g.terminal_color_0  = colors.bg
-	vim.g.terminal_color_1  = colors.red
-	vim.g.terminal_color_2  = colors.green
-	vim.g.terminal_color_3  = colors.yellow
-	vim.g.terminal_color_4  = colors.blue
-	vim.g.terminal_color_5  = colors.magenta
-	vim.g.terminal_color_6  = colors.cyan
-	vim.g.terminal_color_7  = colors.fg
-	vim.g.terminal_color_8  = colors.grey
-	vim.g.terminal_color_9  = colors.red
-	vim.g.terminal_color_10 = colors.green
-	vim.g.terminal_color_11 = colors.yellow
-	vim.g.terminal_color_12 = colors.blue
-	vim.g.terminal_color_13 = colors.magenta
-	vim.g.terminal_color_14 = colors.cyan
-	vim.g.terminal_color_15 = colors.fg
+	vim.g.terminal_color_0  = MidnightNexus.colors.bg
+	vim.g.terminal_color_1  = MidnightNexus.colors.red
+	vim.g.terminal_color_2  = MidnightNexus.colors.green
+	vim.g.terminal_color_3  = MidnightNexus.colors.yellow
+	vim.g.terminal_color_4  = MidnightNexus.colors.blue
+	vim.g.terminal_color_5  = MidnightNexus.colors.magenta
+	vim.g.terminal_color_6  = MidnightNexus.colors.cyan
+	vim.g.terminal_color_7  = MidnightNexus.colors.fg
+	vim.g.terminal_color_8  = MidnightNexus.colors.grey
+	vim.g.terminal_color_9  = MidnightNexus.colors.red
+	vim.g.terminal_color_10 = MidnightNexus.colors.green
+	vim.g.terminal_color_11 = MidnightNexus.colors.yellow
+	vim.g.terminal_color_12 = MidnightNexus.colors.blue
+	vim.g.terminal_color_13 = MidnightNexus.colors.magenta
+	vim.g.terminal_color_14 = MidnightNexus.colors.cyan
+	vim.g.terminal_color_15 = MidnightNexus.colors.fg
 
 	-- Base
-	highlight(0, "Normal",       { fg = colors.fg, bg = colors.bg })
-	highlight(0, "NormalFloat",  { fg = colors.fg, bg = colors.bg_alt })
-	highlight(0, "FloatBorder",  { fg = colors.blue, bg = colors.bg_alt })
-	highlight(0, "Comment",      { fg = colors.grey, italic = true })
+	MidnightNexus.highlight(0, "Normal",       { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg })
+	MidnightNexus.highlight(0, "NormalFloat",  { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "FloatBorder",  { fg = MidnightNexus.colors.blue, bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "Comment",      { fg = MidnightNexus.colors.grey, italic = true })
 
 	-- Legacy Syntax
-	highlight(0, "Constant", { fg = colors.cyan })
-	highlight(0, "String", { fg = colors.green })
-	highlight(0, "Character", { fg = colors.green })
-	highlight(0, "Number", { fg = colors.yellow })
-	highlight(0, "Boolean", { fg = colors.red })
-	highlight(0, "Float", { fg = colors.yellow })
-	highlight(0, "Identifier", { fg = colors.fg })
-	highlight(0, "Function", { fg = colors.blue })
-	highlight(0, "Statement", { fg = colors.magenta, bold = true })
-	highlight(0, "Conditional", { fg = colors.magenta, bold = true })
-	highlight(0, "Repeat", { fg = colors.magenta, bold = true })
-	highlight(0, "Label", { fg = colors.yellow })
-	highlight(0, "Operator", { fg = colors.magenta })
-	highlight(0, "Keyword", { fg = colors.magenta, bold = true })
-	highlight(0, "Exception", { fg = colors.red, bold = true })
-	highlight(0, "PreProc", { fg = colors.orange })
-	highlight(0, "Include", { fg = colors.magenta })
-	highlight(0, "Define", { fg = colors.magenta })
-	highlight(0, "Macro", { fg = colors.orange })
-	highlight(0, "PreCondit", { fg = colors.orange })
-	highlight(0, "Type", { fg = colors.yellow, bold = true })
-	highlight(0, "StorageClass", { fg = colors.magenta })
-	highlight(0, "Structure", { fg = colors.magenta })
-	highlight(0, "Typedef", { fg = colors.magenta })
-	highlight(0, "Special", { fg = colors.orange })
-	highlight(0, "SpecialChar", { fg = colors.red })
-	highlight(0, "Tag", { fg = colors.red })
-	highlight(0, "Delimiter", { fg = colors.fg })
-	highlight(0, "SpecialComment", { fg = colors.grey })
-	highlight(0, "Debug", { fg = colors.red })
+	MidnightNexus.highlight(0, "Constant", { fg = MidnightNexus.colors.cyan })
+	MidnightNexus.highlight(0, "String", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "Character", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "Number", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "Boolean", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "Float", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "Identifier", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "Function", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "Statement", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "Conditional", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "Repeat", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "Label", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "Operator", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Keyword", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "Exception", { fg = MidnightNexus.colors.red, bold = true })
+	MidnightNexus.highlight(0, "PreProc", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "Include", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Define", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Macro", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "PreCondit", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "Type", { fg = MidnightNexus.colors.yellow, bold = true })
+	MidnightNexus.highlight(0, "StorageClass", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Structure", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Typedef", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "Special", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "SpecialChar", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "Tag", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "Delimiter", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "SpecialComment", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "Debug", { fg = MidnightNexus.colors.red })
 
 	-- UI
-	highlight(0, "CursorLine",   { underline = true, bg = colors.bg_alt })
-	highlight(0, "CursorColumn", { bg = colors.bg_alt })
-	highlight(0, "ColorColumn",  { bg = colors.bg_alt })
-	highlight(0, "CursorLineNr", { fg = colors.yellow, bg = colors.bg, bold = true, })
-	highlight(0, "LineNr", { fg = colors.grey, bg = colors.bg, })
-	highlight(0, "SignColumn", { fg = colors.grey, bg = colors.bg, })
-	highlight(0, "StatusLine", { fg = colors.fg, bg = colors.bg_alt, })
-	highlight(0, "StatusLineNC", { fg = colors.grey, bg = colors.bg, })
-	highlight(0, "WinSeparator", { fg = colors.grey, bg = colors.bg, })
-	highlight(0, "VertSplit", { fg = colors.grey, bg = colors.bg, })
-	highlight(0, "Title", { fg = colors.blue, bold = true, })
-	highlight(0, "Directory", { fg = colors.blue, })
+	MidnightNexus.highlight(0, "CursorLine",   { underline = true, bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "CursorColumn", { bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "ColorColumn",  { bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "CursorLineNr", { fg = MidnightNexus.colors.yellow, bg = MidnightNexus.colors.bg, bold = true, })
+	MidnightNexus.highlight(0, "LineNr", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
+	MidnightNexus.highlight(0, "SignColumn", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
+	MidnightNexus.highlight(0, "StatusLine", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg_alt, })
+	MidnightNexus.highlight(0, "StatusLineNC", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
+	MidnightNexus.highlight(0, "WinSeparator", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
+	MidnightNexus.highlight(0, "VertSplit", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
+	MidnightNexus.highlight(0, "Title", { fg = MidnightNexus.colors.blue, bold = true, })
+	MidnightNexus.highlight(0, "Directory", { fg = MidnightNexus.colors.blue, })
 
 	-- Popup Menu
-	highlight(0, "Pmenu", { fg = colors.fg, bg = colors.bg_alt, })
-	highlight(0, "PmenuSel", { fg = colors.bg, bg = colors.blue, bold = true, })
-	highlight(0, "PmenuSbar", { bg = colors.grey, })
-	highlight(0, "PmenuThumb", { bg = colors.fg, })
+	MidnightNexus.highlight(0, "Pmenu", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg_alt, })
+	MidnightNexus.highlight(0, "PmenuSel", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.blue, bold = true, })
+	MidnightNexus.highlight(0, "PmenuSbar", { bg = MidnightNexus.colors.grey, })
+	MidnightNexus.highlight(0, "PmenuThumb", { bg = MidnightNexus.colors.fg, })
 
 	-- Search
-	highlight(0, "Search", { fg = colors.bg, bg = colors.yellow, })
-	highlight(0, "IncSearch", { fg = colors.bg, bg = colors.orange, bold = true, })
-	highlight(0, "CurSearch", { fg = colors.bg, bg = colors.orange, bold = true, })
+	MidnightNexus.highlight(0, "Search", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.yellow, })
+	MidnightNexus.highlight(0, "IncSearch", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.orange, bold = true, })
+	MidnightNexus.highlight(0, "CurSearch", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.orange, bold = true, })
 
 	-- Visual
-	highlight(0, "Visual", { bg = colors.selection, })
-	highlight(0, "VisualNOS", { bg = colors.bg_alt, })
-	highlight(0, "MatchParen", { fg = colors.bg, bg = colors.cyan, bold = true, })
+	MidnightNexus.highlight(0, "Visual", { bg = MidnightNexus.colors.selection, })
+	MidnightNexus.highlight(0, "VisualNOS", { bg = MidnightNexus.colors.bg_alt, })
+	MidnightNexus.highlight(0, "MatchParen", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.cyan, bold = true, })
 
 	-- Messages
-	highlight(0, "Error", { fg = colors.red, bold = true, })
-	highlight(0, "ErrorMsg", { fg = colors.red, bold = true, })
-	highlight(0, "WarningMsg", { fg = colors.yellow, })
-	highlight(0, "MoreMsg", { fg = colors.green, })
-	highlight(0, "Question", { fg = colors.blue, })
-	highlight(0, "ModeMsg", { fg = colors.magenta, })
-	highlight(0, "Todo", { fg = colors.yellow, bold = true, })
+	MidnightNexus.highlight(0, "Error", { fg = MidnightNexus.colors.red, bold = true, })
+	MidnightNexus.highlight(0, "ErrorMsg", { fg = MidnightNexus.colors.red, bold = true, })
+	MidnightNexus.highlight(0, "WarningMsg", { fg = MidnightNexus.colors.yellow, })
+	MidnightNexus.highlight(0, "MoreMsg", { fg = MidnightNexus.colors.green, })
+	MidnightNexus.highlight(0, "Question", { fg = MidnightNexus.colors.blue, })
+	MidnightNexus.highlight(0, "ModeMsg", { fg = MidnightNexus.colors.magenta, })
+	MidnightNexus.highlight(0, "Todo", { fg = MidnightNexus.colors.yellow, bold = true, })
 
 	-- Folding
-	highlight(0, "Folded", { fg = colors.grey, bg = colors.bg_alt, })
-	highlight(0, "FoldColumn", { fg = colors.grey, bg = colors.bg, })
+	MidnightNexus.highlight(0, "Folded", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg_alt, })
+	MidnightNexus.highlight(0, "FoldColumn", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg, })
 
 	-- Diff
-	highlight(0, "DiffAdd", { fg = colors.green, bg = colors.bg_dark, })
-	highlight(0, "DiffDelete", { fg = colors.red, bg = colors.bg_dark, })
-	highlight(0, "DiffChange", { fg = colors.yellow, bg = colors.bg_dark, })
-	highlight(0, "DiffText", { fg = colors.blue, bg = colors.bg_dark, })
+	MidnightNexus.highlight(0, "DiffAdd", { fg = MidnightNexus.colors.green, bg = MidnightNexus.colors.bg_dark, })
+	MidnightNexus.highlight(0, "DiffDelete", { fg = MidnightNexus.colors.red, bg = MidnightNexus.colors.bg_dark, })
+	MidnightNexus.highlight(0, "DiffChange", { fg = MidnightNexus.colors.yellow, bg = MidnightNexus.colors.bg_dark, })
+	MidnightNexus.highlight(0, "DiffText", { fg = MidnightNexus.colors.blue, bg = MidnightNexus.colors.bg_dark, })
 
 	-- Diagnostics
-	highlight(0, "DiagnosticError", { fg = colors.red, })
-	highlight(0, "DiagnosticWarn", { fg = colors.yellow, })
-	highlight(0, "DiagnosticInfo", { fg = colors.blue, })
-	highlight(0, "DiagnosticHint", { fg = colors.cyan, })
-	highlight(0, "DiagnosticOk", { fg = colors.green, })
-	highlight(0, "DiagnosticUnderlineError", { undercurl = true, sp = colors.red, })
-	highlight(0, "DiagnosticUnderlineWarn", { undercurl = true, sp = colors.yellow, })
-	highlight(0, "DiagnosticUnderlineInfo", { undercurl = true, sp = colors.blue, })
-	highlight(0, "DiagnosticUnderlineHint", { undercurl = true, sp = colors.cyan, })
+	MidnightNexus.highlight(0, "DiagnosticError", { fg = MidnightNexus.colors.red, })
+	MidnightNexus.highlight(0, "DiagnosticWarn", { fg = MidnightNexus.colors.yellow, })
+	MidnightNexus.highlight(0, "DiagnosticInfo", { fg = MidnightNexus.colors.blue, })
+	MidnightNexus.highlight(0, "DiagnosticHint", { fg = MidnightNexus.colors.cyan, })
+	MidnightNexus.highlight(0, "DiagnosticOk", { fg = MidnightNexus.colors.green, })
+	MidnightNexus.highlight(0, "DiagnosticUnderlineError", { undercurl = true, sp = MidnightNexus.colors.red, })
+	MidnightNexus.highlight(0, "DiagnosticUnderlineWarn", { undercurl = true, sp = MidnightNexus.colors.yellow, })
+	MidnightNexus.highlight(0, "DiagnosticUnderlineInfo", { undercurl = true, sp = MidnightNexus.colors.blue, })
+	MidnightNexus.highlight(0, "DiagnosticUnderlineHint", { undercurl = true, sp = MidnightNexus.colors.cyan, })
 
 	-- Tree-sitter
 	-- Comments
-	highlight(0, "@comment", { fg = colors.grey, italic = true })
+	MidnightNexus.highlight(0, "@comment", { fg = MidnightNexus.colors.grey, italic = true })
 	-- Variables
-	highlight(0, "@variable", { fg = colors.fg })
-	highlight(0, "@variable.builtin", { fg = colors.red })
-	highlight(0, "@variable.member", { fg = colors.cyan })
+	MidnightNexus.highlight(0, "@variable", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "@variable.builtin", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "@variable.member", { fg = MidnightNexus.colors.cyan })
 	-- Parameters
-	highlight(0, "@parameter", { fg = colors.pink })
-	highlight(0, "@parameter.reference", { fg = colors.pink })
+	MidnightNexus.highlight(0, "@parameter", { fg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "@parameter.reference", { fg = MidnightNexus.colors.pink })
 	-- Properties / Fields
-	highlight(0, "@property", { fg = colors.cyan })
-	highlight(0, "@field", { fg = colors.cyan })
+	MidnightNexus.highlight(0, "@property", { fg = MidnightNexus.colors.cyan })
+	MidnightNexus.highlight(0, "@field", { fg = MidnightNexus.colors.cyan })
 	-- Constants
-	highlight(0, "@constant", { fg = colors.cyan })
-	highlight(0, "@constant.builtin", { fg = colors.red })
-	highlight(0, "@constant.macro", { fg = colors.magenta })
+	MidnightNexus.highlight(0, "@constant", { fg = MidnightNexus.colors.cyan })
+	MidnightNexus.highlight(0, "@constant.builtin", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "@constant.macro", { fg = MidnightNexus.colors.magenta })
 	-- Strings
-	highlight(0, "@string", { fg = colors.green })
-	highlight(0, "@string.documentation", { fg = colors.green })
-	highlight(0, "@string.escape", { fg = colors.red })
-	highlight(0, "@string.regex", { fg = colors.orange })
-	highlight(0, "@string.special", { fg = colors.yellow })
-	highlight(0, "@string.special.symbol", { fg = colors.yellow })
+	MidnightNexus.highlight(0, "@string", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "@string.documentation", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "@string.escape", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "@string.regex", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "@string.special", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@string.special.symbol", { fg = MidnightNexus.colors.yellow })
 	-- Numbers
-	highlight(0, "@number", { fg = colors.yellow })
-	highlight(0, "@float", { fg = colors.yellow })
-	highlight(0, "@boolean", { fg = colors.red })
+	MidnightNexus.highlight(0, "@number", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@float", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@boolean", { fg = MidnightNexus.colors.red })
 	-- Types
-	highlight(0, "@type", { fg = colors.yellow, bold = true })
-	highlight(0, "@type.builtin", { fg = colors.yellow, bold = true })
-	highlight(0, "@type.definition", { fg = colors.yellow, bold = true })
-	highlight(0, "@constructor", { fg = colors.yellow })
+	MidnightNexus.highlight(0, "@type", { fg = MidnightNexus.colors.yellow, bold = true })
+	MidnightNexus.highlight(0, "@type.builtin", { fg = MidnightNexus.colors.yellow, bold = true })
+	MidnightNexus.highlight(0, "@type.definition", { fg = MidnightNexus.colors.yellow, bold = true })
+	MidnightNexus.highlight(0, "@constructor", { fg = MidnightNexus.colors.yellow })
 	-- Functions
-	highlight(0, "@function", { fg = colors.blue })
-	highlight(0, "@function.method", { fg = colors.blue })
-	highlight(0, "@function.call", { fg = colors.pink })
-	highlight(0, "@function.method.call", { fg = colors.green })
-	highlight(0, "@function.builtin", { fg = colors.yellow })
-	highlight(0, "@function.macro", { fg = colors.orange })
+	MidnightNexus.highlight(0, "@function", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "@function.method", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "@function.call", { fg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "@function.method.call", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "@function.builtin", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@function.macro", { fg = MidnightNexus.colors.orange })
 	-- Keywords
-	highlight(0, "@keyword", { fg = colors.magenta, bold = true })
-	highlight(0, "@keyword.function", { fg = colors.magenta, bold = true })
-	highlight(0, "@keyword.return", { fg = colors.magenta, bold = true })
-	highlight(0, "@keyword.import", { fg = colors.magenta })
-	highlight(0, "@keyword.operator", { fg = colors.magenta })
-	highlight(0, "@keyword.repeat", { fg = colors.magenta })
-	highlight(0, "@keyword.conditional", { fg = colors.magenta })
-	highlight(0, "@keyword.exception", { fg = colors.red, bold = true })
+	MidnightNexus.highlight(0, "@keyword", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "@keyword.function", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "@keyword.return", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "@keyword.import", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "@keyword.operator", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "@keyword.repeat", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "@keyword.conditional", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "@keyword.exception", { fg = MidnightNexus.colors.red, bold = true })
 	-- Operators
-	highlight(0, "@operator", { fg = colors.magenta })
+	MidnightNexus.highlight(0, "@operator", { fg = MidnightNexus.colors.magenta })
 	-- Punctuation
-	highlight(0, "@punctuation", { fg = colors.fg })
-	highlight(0, "@punctuation.bracket", { fg = colors.fg })
-	highlight(0, "@punctuation.delimiter", { fg = colors.fg })
-	highlight(0, "@punctuation.special", { fg = colors.yellow })
+	MidnightNexus.highlight(0, "@punctuation", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "@punctuation.bracket", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "@punctuation.delimiter", { fg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "@punctuation.special", { fg = MidnightNexus.colors.yellow })
 	-- Modules
-	highlight(0, "@module", { fg = colors.blue })
-	highlight(0, "@module.builtin", { fg = colors.yellow })
-	highlight(0, "@namespace", { fg = colors.blue })
+	MidnightNexus.highlight(0, "@module", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "@module.builtin", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@namespace", { fg = MidnightNexus.colors.blue })
 	-- Attributes
-	highlight(0, "@attribute", { fg = colors.magenta })
+	MidnightNexus.highlight(0, "@attribute", { fg = MidnightNexus.colors.magenta })
 	-- Labels
-	highlight(0, "@label", { fg = colors.orange })
+	MidnightNexus.highlight(0, "@label", { fg = MidnightNexus.colors.orange })
 	-- Tags
-	highlight(0, "@tag", { fg = colors.red })
-	highlight(0, "@tag.attribute", { fg = colors.yellow })
-	highlight(0, "@tag.delimiter", { fg = colors.grey })
+	MidnightNexus.highlight(0, "@tag", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "@tag.attribute", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "@tag.delimiter", { fg = MidnightNexus.colors.grey })
 
 	-- LSP Semantic Tokens
-	highlight(0, "@lsp.type.class", { link = "@type" })
-	highlight(0, "@lsp.type.enum", { link = "@type" })
-	highlight(0, "@lsp.type.interface", { link = "@type" })
-	highlight(0, "@lsp.type.struct", { link = "@type" })
-	highlight(0, "@lsp.type.type", { link = "@type" })
-	highlight(0, "@lsp.type.typeParameter", { fg = colors.orange })
-	highlight(0, "@lsp.type.function", { link = "@function" })
-	highlight(0, "@lsp.type.method", { link = "@function.method" })
-	highlight(0, "@lsp.type.parameter", { link = "@parameter" })
-	highlight(0, "@lsp.type.property", { link = "@property" })
-	highlight(0, "@lsp.type.variable", { link = "@variable" })
-	highlight(0, "@lsp.type.namespace", { link = "@namespace" })
-	highlight(0, "@lsp.type.keyword", { link = "@keyword" })
-	highlight(0, "@lsp.type.enumMember", { fg = colors.cyan })
+	MidnightNexus.highlight(0, "@lsp.type.class", { link = "@type" })
+	MidnightNexus.highlight(0, "@lsp.type.enum", { link = "@type" })
+	MidnightNexus.highlight(0, "@lsp.type.interface", { link = "@type" })
+	MidnightNexus.highlight(0, "@lsp.type.struct", { link = "@type" })
+	MidnightNexus.highlight(0, "@lsp.type.type", { link = "@type" })
+	MidnightNexus.highlight(0, "@lsp.type.typeParameter", { fg = MidnightNexus.colors.orange })
+	MidnightNexus.highlight(0, "@lsp.type.function", { link = "@function" })
+	MidnightNexus.highlight(0, "@lsp.type.method", { link = "@function.method" })
+	MidnightNexus.highlight(0, "@lsp.type.parameter", { link = "@parameter" })
+	MidnightNexus.highlight(0, "@lsp.type.property", { link = "@property" })
+	MidnightNexus.highlight(0, "@lsp.type.variable", { link = "@variable" })
+	MidnightNexus.highlight(0, "@lsp.type.namespace", { link = "@namespace" })
+	MidnightNexus.highlight(0, "@lsp.type.keyword", { link = "@keyword" })
+	MidnightNexus.highlight(0, "@lsp.type.enumMember", { fg = MidnightNexus.colors.cyan })
 
 	-- Markdown
-	highlight(0, "markdownH1", { fg = colors.red, bold = true })
-	highlight(0, "markdownH2", { fg = colors.magenta, bold = true })
-	highlight(0, "markdownH3", { fg = colors.pink, bold = true })
-	highlight(0, "markdownH4", { fg = colors.green, bold = true })
-	highlight(0, "markdownH5", { fg = colors.cyan, bold = true })
-	highlight(0, "markdownH6", { fg = colors.orange, bold = true })
-	highlight(0, "markdownHeadingDelimiter", { fg = colors.grey })
-	highlight(0, "markdownBold", { fg = colors.orange, bold = true })
-	highlight(0, "markdownItalic", { fg = colors.yellow, italic = true })
-	highlight(0, "markdownCode", { fg = colors.green })
-	highlight(0, "markdownCodeBlock", { fg = colors.green })
-	highlight(0, "markdownLinkText", { fg = colors.blue, underline = true })
-	highlight(0, "markdownUrl", { fg = colors.blue, underline = true })
-	highlight(0, "markdownListMarker", { fg = colors.magenta })
-	highlight(0, "markdownBlockquote", { fg = colors.grey, italic = true })
+	MidnightNexus.highlight(0, "markdownH1", { fg = MidnightNexus.colors.red, bold = true })
+	MidnightNexus.highlight(0, "markdownH2", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "markdownH3", { fg = MidnightNexus.colors.pink, bold = true })
+	MidnightNexus.highlight(0, "markdownH4", { fg = MidnightNexus.colors.green, bold = true })
+	MidnightNexus.highlight(0, "markdownH5", { fg = MidnightNexus.colors.cyan, bold = true })
+	MidnightNexus.highlight(0, "markdownH6", { fg = MidnightNexus.colors.orange, bold = true })
+	MidnightNexus.highlight(0, "markdownHeadingDelimiter", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "markdownBold", { fg = MidnightNexus.colors.orange, bold = true })
+	MidnightNexus.highlight(0, "markdownItalic", { fg = MidnightNexus.colors.yellow, italic = true })
+	MidnightNexus.highlight(0, "markdownCode", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "markdownCodeBlock", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "markdownLinkText", { fg = MidnightNexus.colors.blue, underline = true })
+	MidnightNexus.highlight(0, "markdownUrl", { fg = MidnightNexus.colors.blue, underline = true })
+	MidnightNexus.highlight(0, "markdownListMarker", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "markdownBlockquote", { fg = MidnightNexus.colors.grey, italic = true })
 
 	-- Vim
-	highlight(0, "vimCommand", { fg = "#BB9AF7", bold = true })
-	highlight(0, "vimVar", { fg = "#7DCFFF" })
-	highlight(0, "vimFunctionScope", { fg = "#7DCFFF", bold = true })
-	highlight(0, "vimVarScope", { fg = "#7DCFFF", bold = true })
-	highlight(0, "vimDefName", { fg = "#7AA2F7" })
-	highlight(0, "vim9UserFunc", { fg = "#7AA2F7" })
-	highlight(0, "vimFuncName", { fg = "#F5C2E7" })
-	highlight(0, "vimFunction", { fg = "#F5C2E7" })
-	highlight(0, "vimFuncParam", { fg = "#F5C2E7" })
-	highlight(0, "vimComment", { fg = "#3B4261", italic = true })
-	highlight(0, "vimLet", { fg = "#E0AF68" })
-	highlight(0, "vimFBVar", { fg = "#E0AF68" })
-	highlight(0, "vimHiGroup", { fg = "#E0AF68" })
-	highlight(0, "vimHiGuiFgBg", { fg = "#7AA2F7" })
-	highlight(0, "vimHiGui", { fg = "#7AA2F7" })
-	highlight(0, "vimHiKeyList", { fg = "#BB9AF7" })
-	highlight(0, "vimHiGuiRgb", { fg = "#9ECE6A" })
-	highlight(0, "vimHiAttrib", { fg = "#9ECE6A" })
-	highlight(0, "vimOptionVarName", { fg = "#9ECE6A" })
-	highlight(0, "vimOptionVar", { fg = "#9ECE6A", bold = true })
-	highlight(0, "vimHiCTerm", { fg = "#7AA2F7" })
-	highlight(0, "CursorIM", { fg = "#0F111A", bg = "#F5C2E7" })
-	highlight(0, "ToolbarLine", { bg = "#171B26" })
-	highlight(0, "ToolbarButton", { fg = "#C0CAF5", bg = "#3B4261", bold = true })
-	highlight(0, "StatusLineTerm", { fg = "#C0CAF5", bg = "#171B26" })
-	highlight(0, "StatusLineTermNC", { fg = "#3B4261", bg = "#0F111A" })
-	highlight(0, "SpellBad", { undercurl = true, sp = "#F7768E" })
-	highlight(0, "SpellCap", { undercurl = true, sp = "#E0AF68" })
-	highlight(0, "SpellRare", { undercurl = true, sp = "#7DCFFF" })
-	highlight(0, "SpellLocal", { undercurl = true, sp = "#9ECE6A" })
+	MidnightNexus.highlight(0, "vimCommand", { fg = "#BB9AF7", bold = true })
+	MidnightNexus.highlight(0, "vimVar", { fg = "#7DCFFF" })
+	MidnightNexus.highlight(0, "vimFunctionScope", { fg = "#7DCFFF", bold = true })
+	MidnightNexus.highlight(0, "vimVarScope", { fg = "#7DCFFF", bold = true })
+	MidnightNexus.highlight(0, "vimDefName", { fg = "#7AA2F7" })
+	MidnightNexus.highlight(0, "vim9UserFunc", { fg = "#7AA2F7" })
+	MidnightNexus.highlight(0, "vimFuncName", { fg = "#F5C2E7" })
+	MidnightNexus.highlight(0, "vimFunction", { fg = "#F5C2E7" })
+	MidnightNexus.highlight(0, "vimFuncParam", { fg = "#F5C2E7" })
+	MidnightNexus.highlight(0, "vimComment", { fg = "#3B4261", italic = true })
+	MidnightNexus.highlight(0, "vimLet", { fg = "#E0AF68" })
+	MidnightNexus.highlight(0, "vimFBVar", { fg = "#E0AF68" })
+	MidnightNexus.highlight(0, "vimHiGroup", { fg = "#E0AF68" })
+	MidnightNexus.highlight(0, "vimHiGuiFgBg", { fg = "#7AA2F7" })
+	MidnightNexus.highlight(0, "vimHiGui", { fg = "#7AA2F7" })
+	MidnightNexus.highlight(0, "vimHiKeyList", { fg = "#BB9AF7" })
+	MidnightNexus.highlight(0, "vimHiGuiRgb", { fg = "#9ECE6A" })
+	MidnightNexus.highlight(0, "vimHiAttrib", { fg = "#9ECE6A" })
+	MidnightNexus.highlight(0, "vimOptionVarName", { fg = "#9ECE6A" })
+	MidnightNexus.highlight(0, "vimOptionVar", { fg = "#9ECE6A", bold = true })
+	MidnightNexus.highlight(0, "vimHiCTerm", { fg = "#7AA2F7" })
+	MidnightNexus.highlight(0, "CursorIM", { fg = "#0F111A", bg = "#F5C2E7" })
+	MidnightNexus.highlight(0, "ToolbarLine", { bg = "#171B26" })
+	MidnightNexus.highlight(0, "ToolbarButton", { fg = "#C0CAF5", bg = "#3B4261", bold = true })
+	MidnightNexus.highlight(0, "StatusLineTerm", { fg = "#C0CAF5", bg = "#171B26" })
+	MidnightNexus.highlight(0, "StatusLineTermNC", { fg = "#3B4261", bg = "#0F111A" })
+	MidnightNexus.highlight(0, "SpellBad", { undercurl = true, sp = "#F7768E" })
+	MidnightNexus.highlight(0, "SpellCap", { undercurl = true, sp = "#E0AF68" })
+	MidnightNexus.highlight(0, "SpellRare", { undercurl = true, sp = "#7DCFFF" })
+	MidnightNexus.highlight(0, "SpellLocal", { undercurl = true, sp = "#9ECE6A" })
 
 	-- Misc
-	highlight(0, "WinBar", { fg = colors.fg, bg = colors.bg })
-	highlight(0, "WinBarNC", { fg = colors.grey, bg = colors.bg })
-	highlight(0, "EndOfBuffer", { fg = colors.bg })
-	highlight(0, "Conceal", { fg = colors.grey })
-	highlight(0, "Whitespace", { fg = colors.grey })
-	highlight(0, "NonText", { fg = colors.grey })
-	highlight(0, "SpecialKey", { fg = colors.grey })
-	highlight(0, "QuickFixLine", { bg = colors.bg_alt })
-	highlight(0, "WildMenu", { fg = colors.bg, bg = colors.blue })
-	highlight(0, "Cursor", { fg = colors.bg, bg = colors.fg })
-	highlight(0, "lCursor", { fg = colors.bg, bg = colors.fg })
-	highlight(0, "TermCursor", { fg = colors.bg, bg = colors.green })
+	MidnightNexus.highlight(0, "WinBar", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg })
+	MidnightNexus.highlight(0, "WinBarNC", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg })
+	MidnightNexus.highlight(0, "EndOfBuffer", { fg = MidnightNexus.colors.bg })
+	MidnightNexus.highlight(0, "Conceal", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "Whitespace", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "NonText", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "SpecialKey", { fg = MidnightNexus.colors.grey })
+	MidnightNexus.highlight(0, "QuickFixLine", { bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "WildMenu", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "Cursor", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "lCursor", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.fg })
+	MidnightNexus.highlight(0, "TermCursor", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.green })
 
 	-- Netrw
-	highlight(0, "NetrwConnector", { fg = colors.blue })
-	highlight(0, "netrwDir", { fg = colors.cyan, bold = true })
-	highlight(0, "netrwExe", { fg = colors.red })
-	highlight(0, "netrwSymLink", { fg = colors.magenta, italic = true })
-	highlight(0, "netrwClassify", { fg = colors.grey })
+	MidnightNexus.highlight(0, "NetrwConnector", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "netrwDir", { fg = MidnightNexus.colors.cyan, bold = true })
+	MidnightNexus.highlight(0, "netrwExe", { fg = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "netrwSymLink", { fg = MidnightNexus.colors.magenta, italic = true })
+	MidnightNexus.highlight(0, "netrwClassify", { fg = MidnightNexus.colors.grey })
 end
+-- @#
 
 
 -- File skeletons
@@ -1469,9 +2217,10 @@ function Skeletons.insert_for_current_buf()
 		end
 	end
 end
-vim.keymap.set("n", "<Leader> <Esc>", function()   --KEYMAP: INSERT FILE TYPE SPESIFIC SKELETON
+vim.keymap.set("n", "<Leader> <Esc>", function() --KEYMAP: Insert file type spesific skeleton
 		Skeletons.insert_for_current_buf()
-end, { silent = true, desc = "Insert filetype skeleton" })
+end, Helpers.get_keymap_set_opts("Insert filetype skeleton"))
+-- @#
 
 
 -- 42 header pattern
@@ -1618,10 +2367,9 @@ function Header42.has_header(bufnr)
 	local mail_line = vim.fn.getbufline(bufnr, 6)
 	local created_line = vim.fn.getbufline(bufnr, 8)
 	local updated_line = vim.fn.getbufline(bufnr, 9)
-	local unpack_fn = table.unpack or unpack
-	local m = unpack_fn(mail_line)
-	local c = unpack_fn(created_line)
-	local u = unpack_fn(updated_line)
+	local m = unpack(mail_line)
+	local c = unpack(created_line)
+	local u = unpack(updated_line)
 	return (m and m:find("By:", 1, true) ~= nil)
 		and (c and c:find("Created:", 1, true) ~= nil)
 		and (u and u:find("Updated:", 1, true) ~= nil)
@@ -1697,16 +2445,26 @@ vim.api.nvim_create_autocmd("BufWritePre", {
 		Header42.update(args.buf, false)
 	end,
 })
-vim.keymap.set("n", "<Leader><Esc>", function() --KEYMAP: INSERT 42 HEADER
+vim.keymap.set("n", "<Leader><Esc>", function() --KEYMAP: Insert 42 Header
 	Header42.insert_or_update()
-end, { silent = true, desc = "Insert 42 header" })
+end, Helpers.get_keymap_set_opts("Insert 42 header"))
+-- @#
 
 
--- Netrw / file explorer
-local Netrw = {
+-- File Tree
+local FileTree = {
 	cr_orig = nil,
+	x_orig = nil,
+	ns = vim.api.nvim_create_namespace("netrw_connectors"),
+	has_inline = vim.fn.has("nvim-0.10") == 1,
 }
-local is_win_env = (SYS and SYS.is_win) or (Helpers.get_os() == "Windows")
+
+local yanked_paths = {}
+local cut_paths = {}
+local watchers = {}
+local refresh_timer = nil
+local is_refreshing = false
+local pending_refresh = false
 vim.g.netrw_liststyle = 3
 vim.g.netrw_banner = 0
 vim.g.netrw_keepdir = 0
@@ -1716,16 +2474,51 @@ vim.g.netrw_hide = 1
 if not vim.g.netrw_list_hide or vim.g.netrw_list_hide == "" then
 	vim.g.netrw_list_hide = [[\%(^\|\s\)\.\S\+]]
 end
-vim.g.netrw_localrmdir = is_win_env and "rmdir /s /q" or "rm -rf"
-function Netrw.target_width()
+vim.g.netrw_localrmdir = is_win and "rmdir /s /q" or "rm -rf"
+local function clean_target_path(raw_path)
+	if type(raw_path) ~= "string" or raw_path == "" then return nil end
+	local norm = Helpers.norm_path(raw_path)
+	if not norm or norm == "" then return nil end
+	return norm
+end
+local function path_eq(a, b)
+	if not a or not b then return false end
+	if is_win then
+		return a:lower() == b:lower()
+	end
+	return a == b
+end
+local function is_same_or_descendant(candidate, ancestor)
+	if not candidate or not ancestor then return false end
+	if is_win then
+		candidate = candidate:lower()
+		ancestor = ancestor:lower()
+	end
+	if candidate == ancestor then return true end
+	local prefix = ancestor:match("^/+$") and "/" or (ancestor .. "/")
+	return candidate:sub(1, #prefix) == prefix
+end
+local function exit_visual_mode()
+	local mode = vim.api.nvim_get_mode().mode
+	if mode == "v" or mode == "V" or mode == "\22" then
+		pcall(vim.api.nvim_feedkeys, "\x1b", "n", false)
+	end
+end
+local function drain_typeahead()
+	for _ = 1, 100 do
+		local c = vim.fn.getchar(0)
+		if c == 0 or c == "" then break end
+	end
+end
+function FileTree.target_width()
 	return math.max(15, math.floor(vim.o.columns * 0.15))
 end
-function Netrw.lock_width(win)
-	win = win or Netrw.is_tree_open()
+function FileTree.lock_width(win)
+	win = win or FileTree.is_tree_open()
 	if not win or not vim.api.nvim_win_is_valid(win) then return end
 	vim.wo[win].winfixwidth = true
 	if #vim.api.nvim_tabpage_list_wins(0) > 1 then
-		local wanted = Netrw.target_width()
+		local wanted = FileTree.target_width()
 		if vim.api.nvim_win_get_width(win) ~= wanted then
 			pcall(vim.api.nvim_win_set_width, win, wanted)
 		end
@@ -1744,54 +2537,323 @@ local function validate_relative_subpath(rel_path)
 	end
 	return true
 end
-function Netrw.is_tree_open()
+function FileTree.is_tree_open()
 	for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
 		local buf = vim.api.nvim_win_get_buf(win)
-		if vim.bo[buf].filetype == "netrw" then
+		if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "netrw" then
 			return win
 		end
 	end
 	return nil
 end
-function Netrw.turn_off_banner(netrw_win)
+function FileTree.turn_off_banner(netrw_win)
 	if vim.g.netrw_banner == 0 then return end
 	vim.g.netrw_banner = 0
-	if not vim.api.nvim_win_is_valid(netrw_win) then return end
+	if not netrw_win or not vim.api.nvim_win_is_valid(netrw_win) then return end
 	local buf = vim.api.nvim_win_get_buf(netrw_win)
-	if vim.bo[buf].filetype == "netrw" then
+	if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "netrw" then
 		vim.api.nvim_win_call(netrw_win, function()
-			vim.fn["netrw#Explore"](0, false, 0, "")
+			pcall(vim.fn["netrw#Explore"], 0, false, 0, "")
 		end)
 	end
 end
-function Netrw.refresh(target_dir)
-	local tree_win = Netrw.is_tree_open() or vim.api.nvim_get_current_win()
-	if not vim.api.nvim_win_is_valid(tree_win) then return end
-	vim.api.nvim_win_call(tree_win, function()
-		local root = vim.w.netrw_treetop or vim.b.netrw_curdir or target_dir
-		if not root or root == "" then return end
-		local saved_line = select(1, unpack(vim.api.nvim_win_get_cursor(tree_win)))
-		vim.fn["netrw#Explore"](0, false, 0, root)
-		local last_line = vim.api.nvim_buf_line_count(0)
-		local target_line = math.max(1, math.min(saved_line, last_line))
-		vim.api.nvim_win_set_cursor(tree_win, { target_line, 0 })
+function FileTree.get_root()
+	local raw = vim.w.netrw_treetop or vim.b.netrw_curdir
+	local cleaned = clean_target_path(raw)
+	if cleaned then
+		return Helpers.resolve_path(cleaned) or cleaned
+	end
+	return nil
+end
+local function close_uv_handle(handle)
+	if not handle then return end
+	pcall(function()
+		if not handle:is_closing() then
+			handle:stop()
+			handle:close()
+		end
 	end)
 end
-function Netrw.toggle_hidden_files()
+local function stop_watchers()
+	close_uv_handle(refresh_timer)
+	refresh_timer = nil
+	for dir, handle in pairs(watchers) do
+		close_uv_handle(handle)
+		watchers[dir] = nil
+	end
+end
+local function schedule_debounced_refresh(delay_ms)
+	delay_ms = delay_ms or 80
+	if not refresh_timer then
+		refresh_timer = vim.uv.new_timer()
+	end
+	if not refresh_timer then return end
+	pcall(function()
+		refresh_timer:stop()
+		refresh_timer:start(delay_ms, 0, vim.schedule_wrap(function()
+			if FileTree.is_tree_open() then
+				FileTree.refresh()
+			end
+		end))
+	end)
+end
+local function should_skip_watch_dir(dir_path)
+	local base = vim.fs.basename(dir_path)
+	if not base then return false end
+	local lower = is_win and base:lower() or base
+	return lower == ".git" or lower == "node_modules" or lower == ".cache"
+end
+local function watch_directory(dir_path)
+	local norm = clean_target_path(dir_path)
+	if not norm or norm == "" or watchers[norm] or should_skip_watch_dir(norm) then return end
+	if not Helpers.is_dir(norm) then return end
+	local handle = vim.uv.new_fs_event()
+	if not handle then return end
+	local ok = pcall(function()
+		handle:start(norm, {}, function(err)
+			if err then return end
+			schedule_debounced_refresh(80)
+		end)
+	end)
+	if ok then
+		watchers[norm] = handle
+	else
+		close_uv_handle(handle)
+	end
+end
+local function collect_watched_dirs(buf)
+	local dirs = {}
+	local root = FileTree.get_root()
+	if root then
+		dirs[#dirs + 1] = root
+	end
+	if buf and vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "netrw" then
+		local line_count = vim.api.nvim_buf_line_count(buf)
+		for lnum = 1, line_count do
+			local line = table.concat(vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false))
+			local p = clean_target_path(FileTree.get_fullpath_under_cursor(lnum, false))
+			if p and Helpers.is_dir(p) and (line:match("/%s*$") or line:match("/%s+%-+>") or lnum == 1) then
+				dirs[#dirs + 1] = p
+			end
+		end
+	end
+	return dirs
+end
+local function sync_watchers(buf)
+	local desired = {}
+	for _, d in ipairs(collect_watched_dirs(buf)) do
+		local norm = clean_target_path(d)
+		if norm and not should_skip_watch_dir(norm) then
+			desired[norm] = true
+		end
+	end
+	for existing, handle in pairs(watchers) do
+		if not desired[existing] then
+			close_uv_handle(handle)
+			watchers[existing] = nil
+		end
+	end
+	for norm in pairs(desired) do
+		watch_directory(norm)
+	end
+end
+local function parse_tree_line(line)
+	local depth_str = "| "
+	local classify = (vim.g.netrw_classify == nil or vim.g.netrw_classify ~= 0)
+	local d = 0
+	local rest = line
+	while rest:sub(1, #depth_str) == depth_str do
+		d = d + 1
+		rest = rest:sub(#depth_str + 1)
+	end
+	rest = rest:gsub("%s*%-+>.*$", "")
+	if classify then
+		rest = rest:gsub("[/@%*=|]%s*$", "")
+	end
+	return d, rest
+end
+local function is_line_expanded(buf, lnum)
+	local line_count = vim.api.nvim_buf_line_count(buf)
+	if lnum < 1 or lnum >= line_count then
+		return false
+	end
+	local line = table.concat(vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false))
+	local next_line = table.concat(vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false))
+	local cur_depth = select(1, parse_tree_line(line))
+	local next_depth = select(1, parse_tree_line(next_line))
+	return next_depth > cur_depth
+end
+local function collect_expanded_paths(buf, root)
+	local expanded = {}
+	if not buf or not vim.api.nvim_buf_is_valid(buf) or not root then
+		return expanded
+	end
+	local line_count = vim.api.nvim_buf_line_count(buf)
+	for lnum = 1, line_count - 1 do
+		if is_line_expanded(buf, lnum) then
+			local full = clean_target_path(FileTree.get_fullpath_under_cursor(lnum, false))
+			if full and Helpers.is_dir(full) then
+				expanded[#expanded + 1] = full
+			end
+		end
+	end
+	return expanded
+end
+local function cleanup_spurious_empty_wins(tree_win)
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		if w ~= tree_win and vim.api.nvim_win_is_valid(w) then
+			local b = vim.api.nvim_win_get_buf(w)
+			if vim.api.nvim_buf_is_valid(b) then
+				local name = vim.api.nvim_buf_get_name(b)
+				local ft = vim.bo[b].filetype
+				local bt = vim.bo[b].buftype
+				local lines = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+				local empty_unnamed = (name == "" and ft == "" and bt == "" and #lines == 1 and lines[1] == "")
+				if empty_unnamed and #vim.api.nvim_tabpage_list_wins(0) > 1 then
+					pcall(vim.api.nvim_win_close, w, true)
+				end
+			end
+		end
+	end
+end
+local function clear_netrw_window_vars(win)
+	if not win or not vim.api.nvim_win_is_valid(win) then return end
+	for k in pairs(vim.fn.getwinvar(win, "")) do
+		if type(k) == "string" and k:match("^netrw_") then
+			pcall(vim.api.nvim_win_del_var, win, k)
+		end
+	end
+end
+local function wipe_netrw_buffers(keep_buf)
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if b ~= keep_buf and vim.api.nvim_buf_is_valid(b) and vim.bo[b].filetype == "netrw" then
+			pcall(vim.api.nvim_buf_delete, b, { force = true })
+		end
+	end
+end
+local function trigger_toggle_sync(tree_win)
+	if not tree_win or not vim.api.nvim_win_is_valid(tree_win) then return end
+	local wins_before = {}
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		wins_before[w] = true
+	end
+	vim.api.nvim_win_call(tree_win, function()
+		if FileTree.cr_orig and type(FileTree.cr_orig.callback) == "function" then ---@diagnostic disable-line: undefined-field
+			pcall(FileTree.cr_orig.callback) ---@diagnostic disable-line: undefined-field
+		elseif FileTree.cr_orig and type(FileTree.cr_orig.rhs) == "string" and FileTree.cr_orig.rhs ~= "" then ---@diagnostic disable-line: undefined-field
+			local keys = vim.api.nvim_replace_termcodes(FileTree.cr_orig.rhs, true, false, true) ---@diagnostic disable-line: undefined-field
+			local cmd = (FileTree.cr_orig.noremap == 1) and "normal! " or "normal " ---@diagnostic disable-line: undefined-field
+			pcall(vim.cmd, cmd .. keys)
+		else
+			local keys = vim.api.nvim_replace_termcodes("<Plug>NetrwLocalBrowseCheck", true, false, true)
+			pcall(vim.cmd, "normal " .. keys)
+		end
+	end)
+	for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		if not wins_before[w] and w ~= tree_win and vim.api.nvim_win_is_valid(w) then
+			pcall(vim.api.nvim_win_close, w, true)
+		end
+	end
+	cleanup_spurious_empty_wins(tree_win)
+	if vim.api.nvim_win_is_valid(tree_win) then
+		pcall(vim.api.nvim_set_current_win, tree_win)
+	end
+end
+local function reopen_expanded_dirs(tree_win, buf, target_paths)
+	if not target_paths or #target_paths == 0 then return end
+	local sorted = {}
+	for _, p in ipairs(target_paths) do
+		local norm = clean_target_path(p)
+		if norm and Helpers.is_dir(norm) then
+			sorted[#sorted + 1] = norm
+		end
+	end
+	table.sort(sorted, function(a, b) return #a < #b end)
+	for _, target in ipairs(sorted) do
+		buf = vim.api.nvim_win_get_buf(tree_win)
+		local line_count = vim.api.nvim_buf_line_count(buf)
+		for lnum = 2, line_count do
+			local full = clean_target_path(FileTree.get_fullpath_under_cursor(lnum, false))
+			if full and path_eq(full, target) then
+				if not is_line_expanded(buf, lnum) then
+					pcall(vim.api.nvim_win_set_cursor, tree_win, { lnum, 0 })
+					trigger_toggle_sync(tree_win)
+				end
+				break
+			end
+		end
+	end
+end
+function FileTree.refresh(target_dir)
+	if is_refreshing then
+		pending_refresh = true
+		return
+	end
+	local tree_win = FileTree.is_tree_open()
+	if not tree_win then
+		local cur_win = vim.api.nvim_get_current_win()
+		if cur_win and vim.api.nvim_win_is_valid(cur_win) then
+			local cur_buf = vim.api.nvim_win_get_buf(cur_win)
+			if vim.api.nvim_buf_is_valid(cur_buf) and vim.bo[cur_buf].filetype == "netrw" then
+				tree_win = cur_win
+			end
+		end
+	end
+	if not tree_win or not vim.api.nvim_win_is_valid(tree_win) then return end
+	is_refreshing = true
+	pending_refresh = false
+	local ok, err = pcall(function()
+		vim.api.nvim_win_call(tree_win, function()
+			local buf = vim.api.nvim_win_get_buf(tree_win)
+			local raw_root = target_dir or vim.w.netrw_treetop or vim.b.netrw_curdir
+			local root = clean_target_path(raw_root)
+			if root then
+				root = Helpers.resolve_path(root) or root
+			end
+			if not root or root == "" then return end
+			local cursor = vim.api.nvim_win_get_cursor(tree_win)
+			local saved_line, saved_col = cursor[1], cursor[2]
+			local prev_expanded = collect_expanded_paths(buf, root)
+			local orig_fastbrowse = vim.g.netrw_fastbrowse
+			vim.g.netrw_fastbrowse = 0
+			clear_netrw_window_vars(tree_win)
+			wipe_netrw_buffers(buf)
+			vim.w.netrw_treetop = root
+			vim.b.netrw_curdir = root
+			pcall(vim.fn["netrw#Explore"], 0, false, 0, root)
+			buf = vim.api.nvim_win_get_buf(tree_win)
+			reopen_expanded_dirs(tree_win, buf, prev_expanded)
+			vim.g.netrw_fastbrowse = orig_fastbrowse
+			cleanup_spurious_empty_wins(tree_win)
+			buf = vim.api.nvim_win_get_buf(tree_win)
+			local last_line = vim.api.nvim_buf_line_count(buf)
+			local target_line = math.max(1, math.min(saved_line, last_line))
+			pcall(vim.api.nvim_win_set_cursor, tree_win, { target_line, saved_col })
+			sync_watchers(buf)
+		end)
+	end)
+	is_refreshing = false
+	if not ok then
+		vim.notify("Refresh failed: " .. tostring(err), vim.log.levels.WARN)
+	elseif pending_refresh then
+		pending_refresh = false
+		vim.schedule(function()
+			if FileTree.is_tree_open() then
+				FileTree.refresh()
+			end
+		end)
+	end
+end
+function FileTree.toggle_hidden_files()
 	if not vim.g.netrw_list_hide or vim.g.netrw_list_hide == "" then
 		vim.g.netrw_list_hide = [[\%(^\|\s\)\.\S\+]]
 	end
 	vim.g.netrw_hide = (vim.g.netrw_hide == 1) and 0 or 1
-	Netrw.refresh()
+	FileTree.refresh()
 end
-function Netrw.get_root()
-	local raw = vim.w.netrw_treetop or vim.b.netrw_curdir
-	if not raw or raw == "" then return nil end
-	return Helpers.norm_path(raw)
-end
-function Netrw.get_fullpath_under_cursor(target_lnum, resolve)
+function FileTree.get_fullpath_under_cursor(target_lnum, resolve)
 	if resolve == nil then resolve = true end
-	local base_dir = Netrw.get_root()
+	local base_dir = FileTree.get_root()
 	if not base_dir then return nil end
 	local depth_str = "| "
 	local classify = (vim.g.netrw_classify == nil or vim.g.netrw_classify ~= 0)
@@ -1830,61 +2892,403 @@ function Netrw.get_fullpath_under_cursor(target_lnum, resolve)
 		end
 		raw_path = Helpers.join_path(base_dir, table.concat(parts, "/"))
 	end
-	return resolve and Helpers.resolve_path(raw_path) or raw_path
+	return resolve and clean_target_path(Helpers.resolve_path(raw_path)) or clean_target_path(raw_path)
 end
 local function is_protected_path(path)
-	local root = Netrw.get_root()
-	if not path or not root then return true end
-	local parent = Helpers.join_path(root, "..")
-	return path == root or path == parent
+	local root = FileTree.get_root()
+	local norm_p = clean_target_path(path)
+	if not norm_p or not root then return true end
+	local parent = clean_target_path(Helpers.join_path(root, ".."))
+	local res_p = clean_target_path(Helpers.resolve_path(norm_p))
+	local res_root = clean_target_path(Helpers.resolve_path(root))
+	return path_eq(norm_p, root)
+		or (parent ~= nil and path_eq(norm_p, parent))
+		or (res_p ~= nil and res_root ~= nil and path_eq(res_p, res_root))
 end
-local function invoke_orig_cr()
-	if Netrw.cr_orig and Netrw.cr_orig.callback then
-		Netrw.cr_orig.callback()
-	elseif Netrw.cr_orig and Netrw.cr_orig.rhs then
-		local keys = vim.api.nvim_replace_termcodes(Netrw.cr_orig.rhs, true, false, true)
-		vim.api.nvim_feedkeys(keys, "n", false)
+local function get_visual_paths()
+	local start_line = vim.fn.line("v")
+	local end_line = vim.fn.line(".")
+	if start_line > end_line then start_line, end_line = end_line, start_line end
+	local paths = {}
+	local seen = {}
+	for lnum = start_line, end_line do
+		local p = clean_target_path(FileTree.get_fullpath_under_cursor(lnum, false))
+		if p and not seen[p] and not is_protected_path(p) then
+			seen[p] = true
+			paths[#paths + 1] = p
+		end
+	end
+	return paths
+end
+local function format_shell_cmd(template, target_path)
+	local norm = clean_target_path(target_path) or target_path
+	local base = vim.fs.basename(norm) or norm
+	local quoted_path = vim.fn.shellescape(norm)
+	local quoted_base = vim.fn.shellescape(base)
+	local cmd = template
+	local had_path_placeholder = false
+	if Helpers.contains(cmd, "{path}") then
+		cmd = Helpers.substitute(cmd, "{path}", quoted_path, "g")
+		had_path_placeholder = true
+	end
+	if Helpers.contains(cmd, "{}") then
+		cmd = Helpers.substitute(cmd, "{}", quoted_path, "g")
+		had_path_placeholder = true
+	end
+	if Helpers.contains(cmd, "{name}") then
+		cmd = Helpers.substitute(cmd, "{name}", quoted_base, "g")
+	end
+	if not had_path_placeholder then
+		cmd = cmd .. " " .. quoted_path
+	end
+	return cmd
+end
+local function build_shell_argv(full_cmd)
+	if is_win then
+		return { "cmd.exe", "/c", full_cmd }
+	end
+	return { "sh", "-c", full_cmd }
+end
+local function run_command_on_paths(paths, prompt_text)
+	if #paths == 0 then
+		vim.notify("No items selected.", vim.log.levels.WARN)
+		return
+	end
+	vim.cmd("echohl Question")
+	local cmd_template = vim.fn.input(prompt_text)
+	vim.cmd("echohl None")
+	if not cmd_template or cmd_template:match("^%s*$") then return end
+	local cwd = FileTree.get_root() or vim.uv.cwd()
+	local any_failed = false
+	for _, p in ipairs(paths) do
+		local full_cmd = format_shell_cmd(cmd_template, p)
+		local ok_sys, res = pcall(function()
+			return vim.system(build_shell_argv(full_cmd), { cwd = cwd }):wait()
+		end)
+		if not ok_sys or not res then
+			any_failed = true
+			vim.notify(("Failed to start command on %s: %s"):format(vim.fs.basename(p), tostring(res)), vim.log.levels.WARN)
+		else
+			if res.stdout and res.stdout ~= "" then
+				vim.notify(vim.trim(res.stdout), vim.log.levels.INFO)
+			end
+			if res.stderr and res.stderr ~= "" then
+				vim.notify(vim.trim(res.stderr), vim.log.levels.WARN)
+			end
+			if res.code ~= 0 then
+				any_failed = true
+				vim.notify(("Command failed (exit %d) on %s"):format(res.code, vim.fs.basename(p)), vim.log.levels.WARN)
+			end
+		end
+	end
+	if not any_failed then
+		vim.notify(("Applied command to %d item(s)."):format(#paths), vim.log.levels.INFO)
+	end
+	FileTree.refresh()
+end
+function FileTree.run_cmd_under_cursor()
+	local path = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
+	if not path or is_protected_path(path) then
+		vim.notify("Cannot run command on tree root or parent directory.", vim.log.levels.WARN)
+		return
+	end
+	if not Helpers.exists(path) then
+		vim.notify("Path does not exist: " .. path, vim.log.levels.WARN)
+		return
+	end
+	run_command_on_paths({ path }, ("Command on %s: "):format(vim.fs.basename(path)))
+end
+function FileTree.run_cmd_selected()
+	local paths = get_visual_paths()
+	local valid = {}
+	for _, p in ipairs(paths) do
+		if Helpers.exists(p) then
+			valid[#valid + 1] = p
+		end
+	end
+	exit_visual_mode()
+	vim.schedule(function()
+		drain_typeahead()
+		run_command_on_paths(valid, ("Command on %d item(s): "):format(#valid))
+	end)
+end
+local function copy_entry_recursive(src, dst)
+	local src_norm = clean_target_path(src)
+	local dst_norm = clean_target_path(dst)
+	if not src_norm or not dst_norm then
+		return false, "Invalid source or destination path."
+	end
+	if Helpers.exists(dst_norm) then
+		return false, "Target already exists: " .. vim.fs.basename(dst_norm)
+	end
+	if Helpers.is_dir(src_norm) then
+		local src_resolved = clean_target_path(Helpers.resolve_path(src_norm)) or src_norm
+		local dst_parent_resolved = clean_target_path(Helpers.resolve_path(vim.fs.dirname(dst_norm))) or dst_norm
+		if is_same_or_descendant(dst_parent_resolved, src_resolved) then
+			return false, "Cannot copy directory into itself: " .. vim.fs.basename(src_norm)
+		end
+		local ok_dir, dir_err = Helpers.mkdir_p(dst_norm)
+		if not ok_dir then
+			return false, tostring(dir_err)
+		end
+		local handle, scan_err = vim.uv.fs_scandir(src_norm)
+		if not handle then
+			return false, tostring(scan_err)
+		end
+		while true do
+			local name = vim.uv.fs_scandir_next(handle)
+			if not name then break end
+			local ok_child, child_err = copy_entry_recursive(
+				Helpers.join_path(src_norm, name),
+				Helpers.join_path(dst_norm, name)
+			)
+			if not ok_child then
+				return false, child_err
+			end
+		end
+		return true
+	end
+	local parent = clean_target_path(vim.fs.dirname(dst_norm))
+	if parent and parent ~= "" and not Helpers.is_dir(parent) then
+		local ok_parent, parent_err = Helpers.mkdir_p(parent)
+		if not ok_parent then
+			return false, tostring(parent_err)
+		end
+	end
+	local ok_copy, copy_err = vim.uv.fs_copyfile(src_norm, dst_norm)
+	if not ok_copy then
+		return false, tostring(copy_err)
+	end
+	return true
+end
+local function filter_nested_paths(paths)
+	local result = {}
+	for _, p in ipairs(paths) do
+		local nested = false
+		for _, other in ipairs(paths) do
+			if not path_eq(p, other) and is_same_or_descendant(p, other) then
+				nested = true
+				break
+			end
+		end
+		if not nested then result[#result + 1] = p end
+	end
+	return result
+end
+local function move_entry(src, dst)
+	local src_norm = clean_target_path(src)
+	local dst_norm = clean_target_path(dst)
+	if not src_norm or not dst_norm then
+		return false, "Invalid source or destination path."
+	end
+	if Helpers.exists(dst_norm) then
+		return false, "Target already exists: " .. vim.fs.basename(dst_norm)
+	end
+	if Helpers.is_dir(src_norm) then
+		local src_resolved = clean_target_path(Helpers.resolve_path(src_norm)) or src_norm
+		local dst_parent_resolved = clean_target_path(Helpers.resolve_path(vim.fs.dirname(dst_norm))) or dst_norm
+		if is_same_or_descendant(dst_parent_resolved, src_resolved) then
+			return false, "Cannot move directory into itself: " .. vim.fs.basename(src_norm)
+		end
+	end
+	local parent = clean_target_path(vim.fs.dirname(dst_norm))
+	if parent and parent ~= "" and not Helpers.is_dir(parent) then
+		local ok, err = Helpers.mkdir_p(parent)
+		if not ok then return false, tostring(err) end
+	end
+	local ok, rename_err = vim.uv.fs_rename(src_norm, dst_norm)
+	if ok then return true end
+	local ok_copy, copy_err = copy_entry_recursive(src_norm, dst_norm)
+	if not ok_copy then
+		return false, ("rename failed (%s), copy failed: %s"):format(tostring(rename_err), tostring(copy_err))
+	end
+	local ok_rm, rm_err = Helpers.rm_rf(src_norm)
+	if not ok_rm then
+		return false, "moved but source cleanup failed: " .. tostring(rm_err)
+	end
+	return true
+end
+function FileTree.yank_under_cursor()
+	local path = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
+	if not path or is_protected_path(path) then
+		vim.notify("Cannot yank tree root or parent directory.", vim.log.levels.WARN)
+		return
+	end
+	if not Helpers.exists(path) then
+		vim.notify("Path does not exist: " .. path, vim.log.levels.WARN)
+		return
+	end
+	yanked_paths = { path }
+	cut_paths = {}
+	vim.notify(("Yanked 1 item: %s"):format(vim.fs.basename(path)), vim.log.levels.INFO)
+end
+function FileTree.yank_selected()
+	local paths = get_visual_paths()
+	if #paths == 0 then
+		vim.notify("No yankable items selected.", vim.log.levels.WARN)
+		return
+	end
+	local valid = {}
+	for _, p in ipairs(paths) do
+		if Helpers.exists(p) then
+			valid[#valid + 1] = p
+		end
+	end
+	if #valid == 0 then
+		vim.notify("No existing items selected.", vim.log.levels.WARN)
+		return
+	end
+	yanked_paths = valid
+	cut_paths = {}
+	exit_visual_mode()
+	vim.notify(("Yanked %d item(s)."):format(#valid), vim.log.levels.INFO)
+end
+function FileTree.cut_under_cursor()
+	local path = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
+	if not path or is_protected_path(path) then
+		vim.notify("Cannot cut tree root or parent directory.", vim.log.levels.WARN)
+		return
+	end
+	if not Helpers.exists(path) then
+		vim.notify("Path does not exist: " .. path, vim.log.levels.WARN)
+		return
+	end
+	cut_paths = { path }
+	yanked_paths = {}
+	vim.notify(("Cut 1 item: %s"):format(vim.fs.basename(path)), vim.log.levels.INFO)
+end
+function FileTree.cut_selected()
+	local paths = get_visual_paths()
+	if #paths == 0 then
+		vim.notify("No cuttable items selected.", vim.log.levels.WARN)
+		return
+	end
+	local valid = {}
+	for _, p in ipairs(paths) do
+		if Helpers.exists(p) then
+			valid[#valid + 1] = p
+		end
+	end
+	if #valid == 0 then
+		vim.notify("No existing items selected.", vim.log.levels.WARN)
+		return
+	end
+	cut_paths = valid
+	yanked_paths = {}
+	exit_visual_mode()
+	vim.notify(("Cut %d item(s)."):format(#valid), vim.log.levels.INFO)
+end
+function FileTree.paste_under_cursor()
+	local is_move = #cut_paths > 0
+	local paths = is_move and cut_paths or yanked_paths
+	if #paths == 0 then
+		vim.notify("Nothing to paste.", vim.log.levels.WARN)
+		return
+	end
+	local dest_dir
+	local row = select(1, unpack(vim.api.nvim_win_get_cursor(0)))
+	if row == 1 then
+		dest_dir = FileTree.get_root()
+	else
+		local target = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
+		if target and vim.fs.basename(target) == ".." then
+			dest_dir = clean_target_path(vim.fs.dirname(Helpers.resolve_path(target)))
+		elseif target and Helpers.is_dir(target) then
+			dest_dir = target
+		elseif target then
+			dest_dir = clean_target_path(vim.fs.dirname(target))
+		else
+			dest_dir = FileTree.get_root()
+		end
+	end
+	if not dest_dir or dest_dir == "" then
+		vim.notify("Cannot determine destination directory.", vim.log.levels.WARN)
+		return
+	end
+	local filtered = is_move and filter_nested_paths(paths) or paths
+	local pasted, skipped = 0, 0
+	for _, src in ipairs(filtered) do
+		if Helpers.exists(src) then
+			if is_move and path_eq(clean_target_path(vim.fs.dirname(src)), dest_dir) then
+				skipped = skipped + 1
+			else
+				local dst = Helpers.join_path(dest_dir, vim.fs.basename(src))
+				local ok, err
+				if is_move then
+					ok, err = move_entry(src, dst)
+				else
+					ok, err = copy_entry_recursive(src, dst)
+				end
+				if ok then
+					pasted = pasted + 1
+				else
+					vim.notify("Paste failed: " .. tostring(err), vim.log.levels.WARN)
+				end
+			end
+		end
+	end
+	if is_move then
+		cut_paths = {}
+	end
+	if pasted > 0 or skipped > 0 then
+		local verb = is_move and "FileTreeoved" or "Copied"
+		local msg = ("%s %d item(s)"):format(verb, pasted)
+		if skipped > 0 then
+			msg = msg .. (" - skipped %d already in place"):format(skipped)
+		end
+		vim.notify(msg, vim.log.levels.INFO)
+		FileTree.refresh()
 	end
 end
-function Netrw.enter_directory_under_cursor()
-	local target = Netrw.get_fullpath_under_cursor()
+function FileTree.enter_directory_under_cursor()
+	local target = clean_target_path(FileTree.get_fullpath_under_cursor())
 	if not target or not Helpers.is_dir(target) then return end
+	stop_watchers()
 	local tree_win = vim.api.nvim_get_current_win()
 	vim.api.nvim_win_call(tree_win, function()
 		vim.fn["netrw#SetTreetop"](1, target)
 	end)
+	sync_watchers(vim.api.nvim_win_get_buf(tree_win))
 end
-function Netrw.open_file_tree()
+function FileTree.open_file_tree()
 	vim.g.netrw_banner = 0
 	vim.g.netrw_liststyle = 3
 	vim.g.netrw_winsize = 15
 	vim.g.netrw_keepdir = 0
 	vim.g.netrw_browse_split = 4
 	vim.g.netrw_sort_by = "name"
-	local win = Netrw.is_tree_open()
+	local win = FileTree.is_tree_open()
 	if win ~= nil then
 		vim.api.nvim_set_current_win(win)
+		sync_watchers(vim.api.nvim_win_get_buf(win))
 		return
 	end
 	local buf_path = vim.api.nvim_buf_get_name(0)
-	local start_dir = (buf_path ~= "" and Helpers.exists(buf_path))
+	local raw_start = (buf_path ~= "" and Helpers.exists(buf_path))
 		and (Helpers.is_dir(buf_path) and buf_path or vim.fs.dirname(buf_path))
 		or vim.uv.cwd()
 		or vim.uv.os_homedir()
 		or "."
-	vim.cmd.Lexplore(Helpers.norm_path(start_dir))
-	local opened_win = Netrw.is_tree_open()
-	if opened_win then
-		Netrw.lock_width(opened_win)
+	local start_dir = clean_target_path(raw_start)
+	if start_dir then
+		start_dir = Helpers.resolve_path(start_dir) or start_dir
 	end
-
+	clear_netrw_window_vars(vim.api.nvim_get_current_win())
+	vim.cmd.Lexplore(start_dir)
+	local opened_win = FileTree.is_tree_open()
+	if opened_win then
+		cleanup_spurious_empty_wins(opened_win)
+		FileTree.lock_width(opened_win)
+		sync_watchers(vim.api.nvim_win_get_buf(opened_win))
+	end
 end
-function Netrw.open_under_cursor_split()
-	local full_path = Netrw.get_fullpath_under_cursor()
-	local root_norm = Netrw.get_root()
-	if not full_path or full_path == root_norm then return end
+function FileTree.open_under_cursor_split()
+	local full_path = clean_target_path(FileTree.get_fullpath_under_cursor())
+	local root_norm = FileTree.get_root()
+	if not full_path or path_eq(full_path, root_norm) then return end
 	if Helpers.is_dir(full_path) then
-		invoke_orig_cr()
+		trigger_toggle_sync(vim.api.nvim_get_current_win())
+		sync_watchers(vim.api.nvim_get_current_buf())
 		return
 	end
 	local netrw_win = vim.api.nvim_get_current_win()
@@ -1901,17 +3305,17 @@ function Netrw.open_under_cursor_split()
 			return
 		end
 	end
-	Netrw.turn_off_banner(netrw_win)
+	FileTree.turn_off_banner(netrw_win)
 	vim.cmd("rightbelow vsplit " .. vim.fn.fnameescape(full_path))
 	local proportional_width = math.max(15, math.floor(vim.o.columns * 0.15))
 	vim.api.nvim_win_set_width(netrw_win, proportional_width)
 end
-function Netrw.open_under_cursor_only()
-	local full_path = Netrw.get_fullpath_under_cursor()
-	local root_norm = Netrw.get_root()
-	if not full_path or full_path == root_norm then return end
+function FileTree.open_under_cursor_only()
+	local full_path = clean_target_path(FileTree.get_fullpath_under_cursor())
+	local root_norm = FileTree.get_root()
+	if not full_path or path_eq(full_path, root_norm) then return end
 	if Helpers.is_dir(full_path) then
-		Netrw.enter_directory_under_cursor()
+		FileTree.enter_directory_under_cursor()
 		return
 	end
 	local ok = pcall(vim.cmd, "silent only")
@@ -1921,12 +3325,13 @@ function Netrw.open_under_cursor_only()
 	end
 	vim.cmd.edit(full_path)
 end
-function Netrw.open_under_cursor_vsplit()
-	local full_path = Netrw.get_fullpath_under_cursor()
-	local root_norm = Netrw.get_root()
-	if not full_path or full_path == root_norm then return end
+function FileTree.open_under_cursor_vsplit()
+	local full_path = clean_target_path(FileTree.get_fullpath_under_cursor())
+	local root_norm = FileTree.get_root()
+	if not full_path or path_eq(full_path, root_norm) then return end
 	if Helpers.is_dir(full_path) then
-		invoke_orig_cr()
+		trigger_toggle_sync(vim.api.nvim_get_current_win())
+		sync_watchers(vim.api.nvim_get_current_buf())
 		return
 	end
 	local netrw_win = vim.api.nvim_get_current_win()
@@ -1937,7 +3342,7 @@ function Netrw.open_under_cursor_vsplit()
 		vim.api.nvim_win_set_width(netrw_win, proportional_width)
 	end
 end
-function Netrw.create_entry()
+function FileTree.create_entry()
 	vim.cmd("echohl Question")
 	local f_name = vim.fn.input("\nInput name (directories must end with / or \\): ", "", "file")
 	vim.cmd("echohl None")
@@ -1954,26 +3359,35 @@ function Netrw.create_entry()
 	local directory
 	local row = select(1, unpack(vim.api.nvim_win_get_cursor(0)))
 	if row == 1 then
-		directory = Netrw.get_root()
+		directory = FileTree.get_root()
 	else
-		local target = Netrw.get_fullpath_under_cursor()
-		directory = (target and Helpers.is_dir(target)) and target or vim.fs.dirname(target)
+		local target = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
+		if target and Helpers.is_dir(target) then
+			directory = target
+		elseif target then
+			directory = clean_target_path(vim.fs.dirname(target))
+		end
 	end
-	if not directory then return end
-	local full_path = Helpers.join_path(directory, f_name)
-	if Helpers.exists(full_path) then
-		vim.notify("File or directory already exists: " .. f_name, vim.log.levels.WARN)
+	directory = clean_target_path(directory) or FileTree.get_root()
+	if not directory or directory == "" then
+		vim.notify("Cannot determine target directory.", vim.log.levels.WARN)
 		return
 	end
-	local ok, err = is_dir_req and Helpers.mkdir_p(full_path) or Helpers.touch(full_path)
+	local clean_rel = f_name:gsub("^[/\\]+", ""):gsub("[/\\]+$", "")
+	local full_path = clean_target_path(Helpers.join_path(directory, clean_rel))
+	if not full_path or Helpers.exists(full_path) then
+		vim.notify("File or directory already exists: " .. clean_rel, vim.log.levels.WARN)
+		return
+	end
+	local ok, err = is_dir_req and Helpers.mkdir_p(full_path) or Helpers.touch(full_path) ---@diagnostic disable-line: unbalanced-assignments
 	if not ok then
 		vim.notify("Create failed: " .. tostring(err), vim.log.levels.ERROR)
 		return
 	end
-	Netrw.refresh()
+	FileTree.refresh()
 end
-function Netrw.delete_under_cursor()
-	local path = Netrw.get_fullpath_under_cursor(nil, false)
+function FileTree.delete_under_cursor()
+	local path = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
 	if not path or is_protected_path(path) then
 		vim.notify("Cannot delete tree root or parent directory.", vim.log.levels.WARN)
 		return
@@ -1982,53 +3396,52 @@ function Netrw.delete_under_cursor()
 	local confirm = vim.fn.input(("Delete %s? (y/n): "):format(vim.fs.basename(path)))
 	vim.cmd("echohl None")
 	if confirm == "y" then
-		local ok, err = Helpers.rm_rf(path)
-		if not ok then
-			vim.notify("Delete failed: " .. tostring(err), vim.log.levels.ERROR)
-		end
-		Netrw.refresh()
-	end
-end
-function Netrw.delete_selected()
-	local start_line = vim.fn.line("v")
-	local end_line = select(1, unpack(vim.api.nvim_win_get_cursor(0)))
-	if start_line > end_line then start_line, end_line = end_line, start_line end
-	local paths = {}
-	local seen = {}
-	for lnum = start_line, end_line do
-		local p = Netrw.get_fullpath_under_cursor(lnum, false)
-		if p and not seen[p] and not is_protected_path(p) then
-			seen[p] = true
-			paths[#paths + 1] = p
-		end
-	end
-	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, false, true), "nx", false)
-	if #paths == 0 then
-		vim.notify("No deletable items selected.", vim.log.levels.WARN)
-		return
-	end
-	vim.cmd("echohl Question")
-	local confirm = vim.fn.input(("Delete %d item(s)? (y/n): "):format(#paths))
-	vim.cmd("echohl None")
-	if confirm ~= "y" then return end
-	for _, p in ipairs(paths) do
-		if Helpers.exists(p) then
-			local ok, err = Helpers.rm_rf(p)
+		if Helpers.exists(path) then
+			local ok, err = Helpers.rm_rf(path)
 			if not ok then
 				vim.notify("Delete failed: " .. tostring(err), vim.log.levels.ERROR)
 			end
 		end
+		FileTree.refresh()
 	end
-	Netrw.refresh()
 end
-function Netrw.rename_entry()
-	local old_path = Netrw.get_fullpath_under_cursor(nil, false)
+function FileTree.delete_selected()
+	local paths = get_visual_paths()
+	if #paths == 0 then
+		vim.notify("No deletable items selected.", vim.log.levels.WARN)
+		return
+	end
+	exit_visual_mode()
+	vim.schedule(function()
+		drain_typeahead()
+		vim.cmd("echohl Question")
+		local confirm = vim.fn.input(("Delete %d item(s)? (y/n): "):format(#paths))
+		vim.cmd("echohl None")
+		if confirm ~= "y" then return end
+		for _, p in ipairs(paths) do
+			local norm_p = clean_target_path(p)
+			if norm_p and Helpers.exists(norm_p) then
+				local ok, err = Helpers.rm_rf(norm_p)
+				if not ok then
+					vim.notify("Delete failed: " .. tostring(err), vim.log.levels.ERROR)
+				end
+			end
+		end
+		FileTree.refresh()
+	end)
+end
+function FileTree.rename_entry()
+	local old_path = clean_target_path(FileTree.get_fullpath_under_cursor(nil, false))
 	if not old_path or is_protected_path(old_path) then
 		vim.notify("Cannot rename tree root or parent directory.", vim.log.levels.WARN)
 		return
 	end
 	local old_name = vim.fs.basename(old_path)
-	local directory = Helpers.norm_path(vim.fs.dirname(old_path))
+	local directory = clean_target_path(vim.fs.dirname(old_path))
+	if not directory then
+		vim.notify("Cannot determine parent directory.", vim.log.levels.WARN)
+		return
+	end
 	vim.cmd("echohl Question")
 	local new_name = vim.fn.input("Rename to: ", old_name, "file")
 	vim.cmd("echohl None")
@@ -2038,13 +3451,15 @@ function Netrw.rename_entry()
 		vim.notify(v_err, vim.log.levels.WARN)
 		return
 	end
-	local new_path = Helpers.join_path(directory, new_name)
+	local clean_new = new_name:gsub("^[/\\]+", ""):gsub("[/\\]+$", "")
+	local new_path = clean_target_path(Helpers.join_path(directory, clean_new))
+	if not new_path then return end
 	if Helpers.exists(new_path) then
-		vim.notify("Target already exists: " .. new_name, vim.log.levels.WARN)
+		vim.notify("Target already exists: " .. clean_new, vim.log.levels.WARN)
 		return
 	end
-	local new_parent = Helpers.norm_path(vim.fs.dirname(new_path))
-	if new_parent ~= "" and not Helpers.is_dir(new_parent) then
+	local new_parent = clean_target_path(vim.fs.dirname(new_path))
+	if new_parent and new_parent ~= "" and not Helpers.is_dir(new_parent) then
 		Helpers.mkdir_p(new_parent)
 	end
 	local ok, err = vim.uv.fs_rename(old_path, new_path)
@@ -2052,69 +3467,355 @@ function Netrw.rename_entry()
 		vim.notify("Rename failed: " .. tostring(err), vim.log.levels.ERROR)
 		return
 	end
-	Netrw.refresh()
+	FileTree.refresh()
 end
-function Netrw.cd_to_current_file()
+function FileTree.cd_to_current_file()
 	if vim.bo.buftype ~= "" or vim.bo.filetype == "netrw" or vim.fn.win_gettype() ~= "" then return end
 	local file_name = vim.api.nvim_buf_get_name(0)
 	if file_name == "" or Helpers.is_dir(file_name) or not Helpers.exists(file_name) then return end
-	local dir = Helpers.resolve_path(vim.fs.dirname(file_name))
-	if dir ~= "" and Helpers.is_dir(dir) then
+	local dir = clean_target_path(Helpers.resolve_path(vim.fs.dirname(file_name)))
+	if dir and dir ~= "" and Helpers.is_dir(dir) then
 		pcall(vim.api.nvim_set_current_dir, dir)
 	end
 end
-local netrw_maps_augroup = vim.api.nvim_create_augroup("NetrwMaps", { clear = true })
-vim.api.nvim_create_autocmd("FileType", {
-	group = netrw_maps_augroup,
-	pattern = "netrw",
-	callback = function(ev)
-		vim.cmd([[cnoreabbrev <buffer> <expr> w (getcmdtype() ==# ':' && getcmdline() ==# 'w') ? '' : 'w']])
-		if Netrw.cr_orig == nil then
-			Netrw.cr_orig = vim.fn.maparg("<CR>", "n", false, true)
+function FileTree.netrw_operations_setup()
+	local netrw_maps_augroup = vim.api.nvim_create_augroup("NetrwFileTreeaps", { clear = true })
+	vim.api.nvim_create_autocmd("FileType", {
+		group = netrw_maps_augroup,
+		pattern = "netrw",
+		callback = function(ev)
+			vim.cmd([[cnoreabbrev <buffer> <expr> w (getcmdtype() ==# ':' && getcmdline() ==# 'w') ? '' : 'w']])
+			if not FileTree.cr_orig or vim.tbl_isempty(FileTree.cr_orig) then
+				local mapped = vim.fn.maparg("<CR>", "n", false, true)
+				if mapped and not vim.tbl_isempty(mapped) then
+					FileTree.cr_orig = mapped
+				end
+			end
+			if not FileTree.x_orig or vim.tbl_isempty(FileTree.x_orig) then
+				local mapped = vim.fn.maparg("x", "n", false, true)
+				if mapped and not vim.tbl_isempty(mapped) then
+					FileTree.x_orig = mapped
+				end
+			end
+			vim.api.nvim_set_hl(0, "Question", { fg = "#BB9AF7", bold = true })
+			vim.opt_local.colorcolumn = "0"
+			vim.opt_local.statusline = "%!v:lua.StatusLineRender(2)"
+			sync_watchers(ev.buf)
+			local opts = { buffer = ev.buf, silent = true }
+			local unmap_keys = { "<CR>", "<Space>", "<C-l>", "<C-h>", "<C-k>", "<C-j>", "%", "o", "d", "D", "R", "v", "i", "I", "s", "y", "p", "P", "!", "x" }
+			for _, lhs in ipairs(unmap_keys) do
+				pcall(vim.keymap.del, "n", lhs, opts)
+			end
+			pcall(vim.keymap.del, "v", "y", opts)
+			pcall(vim.keymap.del, "v", "x", opts)
+			pcall(vim.keymap.del, "v", "!", opts)
+			vim.keymap.set("n", "s", function()
+				local sort_modes = { name = "time", time = "size", size = "exten", exten = "name" }
+				local current = vim.b.netrw_sort_by or vim.g.netrw_sort_by or "name"
+				local next_mode = sort_modes[current] or "name"
+				vim.g.netrw_sort_by = next_mode
+				vim.b.netrw_sort_by = next_mode
+				FileTree.refresh()
+			end, opts)
+			vim.keymap.set("n", "<CR>", FileTree.open_under_cursor_split, opts)
+			vim.keymap.set("n", "<Leader><CR>", FileTree.open_under_cursor_only, opts)
+			vim.keymap.set("n", "<Leader>s<CR>", FileTree.open_under_cursor_vsplit, opts)
+			vim.keymap.set("n", "%", FileTree.create_entry, { buffer = ev.buf, silent = true, nowait = true })
+			vim.keymap.set("n", "r", FileTree.rename_entry, opts)
+			vim.keymap.set("n", "<C-l>", "<C-w>l", opts)
+			vim.keymap.set("n", "<C-h>", "<C-w>h", opts)
+			vim.keymap.set("n", "<C-k>", "<C-w>k", opts)
+			vim.keymap.set("n", "<C-j>", "<C-w>j", opts)
+			vim.keymap.set("n", "i", FileTree.toggle_hidden_files, opts)
+			vim.keymap.set("n", "d", FileTree.delete_under_cursor, opts)
+			vim.keymap.set("v", "d", FileTree.delete_selected, opts)
+			vim.keymap.set("n", "y", FileTree.yank_under_cursor, opts)
+			vim.keymap.set("v", "y", FileTree.yank_selected, opts)
+			vim.keymap.set("n", "x", FileTree.cut_under_cursor, opts)
+			vim.keymap.set("v", "x", FileTree.cut_selected, opts)
+			vim.keymap.set("n", "p", FileTree.paste_under_cursor, opts)
+			vim.keymap.set("n", "!", FileTree.run_cmd_under_cursor, opts)
+			vim.keymap.set("v", "!", FileTree.run_cmd_selected, opts)
+			vim.keymap.set("n", "<Leader>x", function()
+				if FileTree.x_orig and not vim.tbl_isempty(FileTree.x_orig) then
+					if type(FileTree.x_orig.callback) == "function" then ---@diagnostic disable-line: undefined-field
+						pcall(FileTree.x_orig.callback) ---@diagnostic disable-line: undefined-field
+					elseif type(FileTree.x_orig.rhs) == "string" and FileTree.x_orig.rhs ~= "" then ---@diagnostic disable-line: undefined-field
+						local keys = vim.api.nvim_replace_termcodes(FileTree.x_orig.rhs, true, false, true) ---@diagnostic disable-line: undefined-field
+						local cmd = (FileTree.x_orig.noremap == 1) and "normal! " or "normal " ---@diagnostic disable-line: undefined-field
+						pcall(vim.cmd, cmd .. keys)
+					end
+				else
+					pcall(vim.cmd, "silent! call netrw#SpecialOpen()")
+				end
+			end, { buffer = ev.buf, silent = true, nowait = true })
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		group = netrw_maps_augroup,
+		pattern = "*",
+		callback = function(ev)
+			if vim.api.nvim_buf_is_valid(ev.buf) and vim.bo[ev.buf].filetype == "netrw" and not FileTree.is_tree_open() then
+				stop_watchers()
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("VimLeavePre", {
+		group = netrw_maps_augroup,
+		callback = stop_watchers,
+	})
+	vim.api.nvim_create_autocmd("FocusGained", {
+		group = netrw_maps_augroup,
+		callback = function()
+			if FileTree.is_tree_open() then
+				schedule_debounced_refresh(50)
+			end
+		end,
+	})
+	local cd_to_file_augroup = vim.api.nvim_create_augroup("CdToFile", { clear = true })
+	vim.api.nvim_create_autocmd("BufEnter", {
+		group = cd_to_file_augroup,
+		pattern = "*",
+		callback = FileTree.cd_to_current_file,
+	})
+	vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+		group = netrw_maps_augroup,
+		callback = function()
+			FileTree.lock_width()
+		end,
+	})
+end
+local function read_netrw_var(buf, key)
+	local bval = vim.b[buf][key]
+	if bval ~= nil and bval ~= vim.NIL then
+		return bval
+	end
+	local gval = vim.g[key]
+	if gval ~= nil and gval ~= vim.NIL then
+		return gval
+	end
+	return nil
+end
+local function set_netrw_hl()
+	vim.api.nvim_set_hl(0, "NetrwSize", { fg = "#E0AF68" })
+	vim.api.nvim_set_hl(0, "NetrwConnector", { link = "Comment", default = true })
+end
+local function parse_netrw_line(line, depth_str)
+	local depth = 0
+	local rest = line
+	local step = #depth_str
+	while step > 0 and rest:sub(1, step) == depth_str do
+		depth = depth + 1
+		rest = rest:sub(step + 1)
+	end
+	local name = rest:gsub("^%d+/?%s*", "")
+	name = name:gsub("%s*%->.*$", "")
+	local classify = vim.g.netrw_classify
+	if classify == nil or classify == vim.NIL or classify ~= 0 then
+		name = name:gsub("[/@%*=|]+%s*$", "")
+	else
+		name = name:gsub("/%s*$", "")
+	end
+	return depth, name
+end
+local function is_netrw_banner(line)
+	return line:match('^"[ =]') ~= nil
+end
+local function format_size(bytes)
+	local n = tonumber(bytes)
+	if not n or n < 0 then return "" end
+	local units = { "B", "K", "FileTree", "G", "T" }
+	local i = 1
+	while n >= 1024 and i < #units do
+		n = n / 1024
+		i = i + 1
+	end
+	if i == 1 then
+		return string.format("%d%s", n, units[i])
+	end
+	return string.format("%.1f%s", n, units[i])
+end
+local function format_time(epoch)
+	if not epoch or epoch < 0 then return "" end
+	local ok, formatted = pcall(os.date, "%Y-%m-%d %H:%FileTree", epoch)
+	return (ok and type(formatted) == "string") and formatted or ""
+end
+local function get_buf_base_dir(buf, is_tree)
+	if is_tree then
+		for _, win in ipairs(vim.api.nvim_list_wins()) do
+			if vim.api.nvim_win_get_buf(win) == buf and vim.w[win] then
+				local treetop = vim.w[win].netrw_treetop
+				if treetop ~= nil and treetop ~= vim.NIL and treetop ~= "" then
+					return treetop
+				end
+			end
 		end
-		vim.api.nvim_set_hl(0, "Question", { fg = "#BB9AF7", bold = true })
-		vim.opt_local.colorcolumn = "0"
-		vim.opt_local.statusline = "%!v:lua.StatusLineRender(2)"
-		local opts = { buffer = ev.buf, silent = true }
-		local unmap_keys = { "<CR>", "<Space>", "<C-l>", "<C-h>", "<C-k>", "<C-j>", "%", "o", "d", "D", "R", "v", "i", "I", "s" }
-		for _, lhs in ipairs(unmap_keys) do
-			pcall(vim.keymap.del, "n", lhs, opts)
+	end
+	local curdir = vim.b[buf].netrw_curdir
+	if curdir ~= nil and curdir ~= vim.NIL and curdir ~= "" then
+		return curdir
+	end
+	return nil
+end
+local function ensure_window_conceal(buf)
+	for _, win in ipairs(vim.api.nvim_list_wins()) do
+		if vim.api.nvim_win_get_buf(win) == buf then
+			vim.wo[win].conceallevel = 2
+			vim.wo[win].concealcursor = "nvc"
 		end
-		vim.keymap.set("n", "s", function()
-			local sort_modes = { name = "time", time = "size", size = "exten", exten = "name" }
-			local current = vim.b.netrw_sort_by or vim.g.netrw_sort_by or "name"
-			local next_mode = sort_modes[current] or "name"
-			vim.g.netrw_sort_by = next_mode
-			vim.b.netrw_sort_by = next_mode
-			Netrw.refresh()
-		end, opts)
-		vim.keymap.set("n", "<CR>", Netrw.open_under_cursor_split, opts)
-		vim.keymap.set("n", "<Leader><CR>", Netrw.open_under_cursor_only, opts)
-		vim.keymap.set("n", "<Leader>s<CR>", Netrw.open_under_cursor_vsplit, opts)
-		vim.keymap.set("n", "%", Netrw.create_entry, { buffer = ev.buf, silent = true, nowait = true })
-		vim.keymap.set("n", "r", Netrw.rename_entry, opts)
-		vim.keymap.set("n", "<C-l>", "<C-w>l", opts)
-		vim.keymap.set("n", "<C-h>", "<C-w>h", opts)
-		vim.keymap.set("n", "<C-k>", "<C-w>k", opts)
-		vim.keymap.set("n", "<C-j>", "<C-w>j", opts)
-		vim.keymap.set("n", "i", Netrw.toggle_hidden_files, opts)
-		vim.keymap.set("n", "d", Netrw.delete_under_cursor, opts)
-		vim.keymap.set("v", "d", Netrw.delete_selected, opts)
-	end,
-})
-local cd_to_file_augroup = vim.api.nvim_create_augroup("CdToFile", { clear = true })
-vim.api.nvim_create_autocmd("BufEnter", {
-	group = cd_to_file_augroup,
-	pattern = "*",
-	callback = Netrw.cd_to_current_file,
-})
-vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
-	group = netrw_maps_augroup,
-	callback = function()
-		Netrw.lock_width()
-	end,
-})
-vim.keymap.set("n", "<Leader>ft", Netrw.open_file_tree, { silent = true })
+	end
+end
+function FileTree.render(buf)
+	if not vim.api.nvim_buf_is_valid(buf) then return end
+	if vim.bo[buf].filetype ~= "netrw" then return end
+	vim.api.nvim_buf_clear_namespace(buf, FileTree.ns, 0, -1)
+	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+	local count = #lines
+	if count == 0 then return end
+	local raw_depth = read_netrw_var(buf, "netrw_treedepthstring")
+	local depth_str = (type(raw_depth) == "string" and raw_depth ~= "") and raw_depth or "| "
+	local depth_step = #depth_str
+	local depths = {}
+	local names = {}
+	local has_tree_lines = false
+	for i = 1, count do
+		local d, name = parse_netrw_line(lines[i], depth_str)
+		depths[i] = d
+		names[i] = name
+		if d > 0 then has_tree_lines = true end
+	end
+	local is_last = {}
+	local active_depth = {}
+	for i = count, 1, -1 do
+		local d = depths[i]
+		for k, _ in pairs(active_depth) do
+			if k > d then
+				active_depth[k] = nil
+			end
+		end
+		if d > 0 then
+			is_last[i] = not active_depth[d]
+			active_depth[d] = true
+		end
+	end
+	local sort_mode = tostring(read_netrw_var(buf, "netrw_sort_by") or "name"):lower()
+	local is_size = sort_mode:sub(1, 1) == "s"
+	local is_time = sort_mode:sub(1, 1) == "t"
+	local liststyle = tonumber(read_netrw_var(buf, "netrw_liststyle")) or 0
+	local is_tree = (liststyle == 3) or has_tree_lines
+	local base_dir = get_buf_base_dir(buf, is_tree)
+	local show_meta = (is_size or is_time)
+		and base_dir ~= nil
+		and (liststyle == 0 or liststyle == 3)
+	local branch_stack = {}
+	local dir_stack = {}
+	local uv = vim.uv or vim.loop
+	local virt_pos = FileTree.has_inline and "inline" or "overlay"
+	local conceal_val = FileTree.has_inline and "" or nil
+	local leaf_last = FileTree.has_inline and "╰▸ " or "╰─"
+	local leaf_mid = FileTree.has_inline and "├▸ " or "├─"
+	for i = 1, count do
+		local line = lines[i]
+		local d = depths[i]
+		local name = names[i]
+		if d > 0 then
+			local prefix_parts = {}
+			for k = 1, d - 1 do
+				prefix_parts[k] = branch_stack[k] and "│ " or "  "
+			end
+			prefix_parts[d] = is_last[i] and leaf_last or leaf_mid
+			branch_stack[d] = not is_last[i]
+			vim.api.nvim_buf_set_extmark(buf, FileTree.ns, i - 1, 0, {
+				end_col = math.min(d * depth_step, #line),
+				conceal = conceal_val,
+				virt_text = { { table.concat(prefix_parts), "NetrwConnector" } },
+				virt_text_pos = virt_pos,
+				strict = false,
+			})
+			for k = 1, d - 1 do
+				if dir_stack[k] == nil then
+					dir_stack[k] = ""
+				end
+			end
+			dir_stack[d] = name
+			for k = d + 1, #dir_stack do
+				dir_stack[k] = nil
+			end
+		else
+			branch_stack = {}
+			dir_stack = {}
+		end
+		if show_meta and not is_netrw_banner(line) and name ~= "" and name ~= "." and name ~= ".." then
+			local full_path = nil
+			if d > 0 then
+				full_path = Helpers.join_path(base_dir, unpack(dir_stack, 1, d))
+			elseif is_tree then
+				full_path = Helpers.norm_path(base_dir)
+			else
+				full_path = Helpers.join_path(base_dir, name)
+			end
+			if full_path and full_path ~= "" then
+				local st = Helpers.stat(full_path) or (uv and uv.fs_lstat and uv.fs_lstat(full_path))
+				if st then
+					local formatted = ""
+					if is_size and st.type == "file" then
+						formatted = "  " .. format_size(st.size)
+					elseif is_time and st.mtime then
+						formatted = "  " .. format_time(st.mtime.sec)
+					end
+					if formatted ~= "" then
+						vim.api.nvim_buf_set_extmark(buf, FileTree.ns, i - 1, 0, {
+							virt_text = { { formatted, "NetrwSize" } },
+							virt_text_pos = "eol",
+							strict = false,
+						})
+					end
+				end
+			end
+		end
+	end
+end
+function FileTree.render_all()
+	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == "netrw" then
+			FileTree.render(buf)
+		end
+	end
+end
+function FileTree.netrw_syntax_setup()
+	local group = vim.api.nvim_create_augroup("NetrwSyntax", { clear = true })
+	set_netrw_hl()
+	vim.api.nvim_create_autocmd("ColorScheme", {
+		group = group,
+		pattern = "*",
+		callback = set_netrw_hl,
+	})
+	vim.api.nvim_create_autocmd({ "FileType", "BufWinEnter", "BufEnter", "TextChanged" }, {
+		group = group,
+		pattern = "*",
+		callback = function(args)
+			if vim.bo[args.buf].filetype == "netrw" then
+				ensure_window_conceal(args.buf)
+				FileTree.render(args.buf)
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "FocusGained", "WinResized", "VimResized" }, {
+		group = group,
+		pattern = "*",
+		callback = FileTree.render_all,
+	})
+end
+function FileTree.setup()
+	FileTree.netrw_operations_setup()
+	FileTree.netrw_syntax_setup()
+end
+FileTree.setup()
+FileTree.debug = true
+vim.keymap.set("n", "<Leader>ft", function() --KEYMAP: Open file tree
+	FileTree.open_file_tree()
+end, Helpers.get_keymap_set_opts("Open file tree"))
+-- @#
 
 
 -- Terminal
@@ -2881,1038 +4582,1985 @@ function Terminal.setup(opts)
 	Terminal.reposition_open_windows()
 end
 Terminal.setup()
-
-
--- C syntax highlighting and tags
-CSyntaxV = vim.api.nvim_create_augroup("CSyntax", { clear = true })
-vim.api.nvim_create_autocmd({"FileType"}, {
-	group = CSyntaxV,
-	pattern = "c",
-	callback = function(args)
-		vim.treesitter.start(args.buf, "c")
-	end
-})
-function CCtags()
-	local handle = io.popen("which ctags")
-	if handle == nil then return end
-	local ctags = vim.trim(handle:read("*a"))
-	handle:close()
-	if vim.fn.executable(ctags) == 0 then
-		print("Ctags doesn't exist on your machine!!")
-		return
-	end
-	local compiler = (vim.fn.executable("gcc") ~= 0) and "gcc" or (vim.fn.executable("clang") ~= 0 ) and "clang" or ""
-	if compiler == "" then
-		print("No C compiler found to detect include paths!!")
-		return
-	end
-	local file_path = vim.fn.expand("%:p:h")
-	handle = io.popen("echo | "..compiler.." -v -x c - 2>&1")
-	if handle == nil then return end
-	if not handle then
-		return
-	end
-	local raw = handle:read("*a")
-	handle:close()
-	local include_dirs = {}
-	local in_includes = false
-	for _, line in ipairs(Helpers.split(raw, "\n")) do
-		if string.find(line, "#include <...>", 1, true) then
-			in_includes = true
-			goto continue
-		end
-		if in_includes then
-			if string.find(line, "End of search list", 1, true) then
-				break
-			end
-			local dir = vim.trim(line)
-			if vim.fn.isdirectory(dir) == 1 then
-				table.insert(include_dirs, dir)
+vim.keymap.set("n", "<Leader>man", function() --KEYMAP: Open terminal with manpage for word under cursor
+	local cword = vim.fn.expand('<cword>')
+	if cword == "" then return end
+	vim.fn.jobstart("man -w "..cword, {
+		on_exit = function(_, exit_code)
+			if exit_code == 0 then
+				vim.schedule(function()
+					Terminal.toggle("man " .. cword)
+				end)
+			else
+				vim.schedule(function()
+					vim.api.nvim_echo({{ "No manual entry for " .. cword, "ErrorMsg" }}, true, {})
+				end)
 			end
 		end
-		::continue::
+	})
+end, Helpers.get_keymap_set_opts("Open terminal with manpage for word under cursor", { noremap = true }))
+vim.keymap.set("n", "<Leader>help", function() --KEYMAP: Open terminal with pydocs for word under cursor
+	local cword = vim.fn.expand('<cword>')
+	if cword == "" then return end
+	local check_cmd = string.format("python3 -c \"import pydoc; pydoc.render_doc('%s')\"", cword)
+	vim.fn.jobstart(check_cmd, {
+		on_exit = function(_, exit_code)
+			if exit_code == 0 then
+				vim.schedule(function()
+					Terminal.toggle("python3 -c \"help(" .. cword .. ")\"")
+				end)
+			else
+				vim.schedule(function()
+					vim.api.nvim_echo({{ "No Python help found for " .. cword, "ErrorMsg" }}, true, {})
+				end)
+			end
+		end
+	})
+end, Helpers.get_keymap_set_opts("Open terminal with pydocs for word under cursor", { noremap = true }))
+-- @#
+
+
+-- Tags
+local Tags = {
+	hooks = { fetch = nil, allow_loopback_http = false },
+}
+
+local NIGHTLY_REPO = "universal-ctags/ctags-nightly-build"
+local WIN32_REPO = "universal-ctags/ctags-win32"
+local CTAGS_UNIX_ARCH_SLUGS = {
+	x86_64 = { x86_64 = true, amd64 = true },
+	arm64 = { arm64 = true, aarch64 = true },
+	ppc64le = { ppc64le = true },
+	riscv64 = { riscv64 = true },
+}
+function Tags.asset_ranker(p)
+	if p.is_win then
+		local win_arch = (p.arch == "x86") and "x86" or "x64"
+		local arch_suffix = "-" .. win_arch
+		return { WIN32_REPO, NIGHTLY_REPO }, function(name)
+			if type(name) ~= "string" then
+				return nil
+			end
+			local base = name:match("^(.+)%.zip$")
+			if not base then
+				return nil
+			end
+			base = base:gsub("%.release$", "")
+			local lower = base:lower()
+			if lower:find("debug", 1, true) or lower:find("clang", 1, true) then
+				return nil
+			end
+			if not lower:match("^u?ctags") then
+				return nil
+			end
+			if base:sub(-#arch_suffix) ~= arch_suffix then
+				return nil
+			end
+			return 1
+		end
 	end
-	print("Generating tags...")
-	local cmd1 = ctags.." -R --languages=C --c-kinds=+p "..vim.fn.shellescape(file_path)..">/dev/null 2>&1"
-	local cmd2 = ctags.." -R --language-force=C --c-kinds=+p -a "..table.concat(include_dirs, " ")..">/dev/null 2>&1"
-	vim.fn.system(cmd1)
-	if vim.v.shell_error ~= 0 then
-		print("Failed to generate Tags!!")
-		return
+	local os_slugs
+	if p.is_linux then
+		os_slugs = { linux = true }
+	elseif p.is_mac then
+		os_slugs = { macos = true, darwin = true }
+	elseif p.is_bsd then
+		os_slugs = { [p.bsd or "freebsd"] = true }
 	end
-	vim.fn.system(cmd2)
-	if vim.v.shell_error ~= 0 then
-		print("Failed to generate Tags!!")
-		return
+	local arch_slugs = CTAGS_UNIX_ARCH_SLUGS[p.arch or ""]
+	if not os_slugs or not arch_slugs then
+		return nil, string.format("Unsupported platform for ctags bootstrap: %s (%s)", tostring(p.os), tostring(p.arch or p.raw_arch))
 	end
-	print("Tags generated successfully!")
+	return { NIGHTLY_REPO }, function(name)
+		if type(name) ~= "string" then
+			return nil
+		end
+		local base, comp = name:match("^(.+)%.tar%.([xg]z)$")
+		if not base then
+			return nil
+		end
+		base = base:gsub("%.release$", "")
+		if base:find("debug", 1, true) or base:find("%.pkg$") then
+			return nil
+		end
+		local rest = base:match("^uctags%-%d[%w%.]*%-(.+)$")
+		if not rest then
+			return nil
+		end
+		local parts = {}
+		for part in rest:gmatch("[^%-]+") do
+			parts[#parts + 1] = part
+		end
+		local os_part, arch_part
+		if #parts == 2 then
+			os_part, arch_part = parts[1], parts[2]
+		elseif #parts == 3 and parts[2]:match("^%d[%d%.]*$") then
+			os_part, arch_part = parts[1], parts[3]
+		else
+			return nil
+		end
+		if not os_slugs[os_part] or not arch_slugs[arch_part] then
+			return nil
+		end
+		return comp == "gz" and 1 or 2
+	end
 end
-vim.api.nvim_create_user_command("Cctags", function()
-	CCtags()
-end, {})
-
-
--- Python syntax highlighting and tags
-local PYSyntaxGI = vim.api.nvim_create_augroup("PYSyntax", { clear = true })
-vim.api.nvim_create_autocmd({"FileType"}, {
-	group = PYSyntaxGI,
-	pattern = "python",
-	callback = function(args)
-		vim.opt_local.expandtab = true
-		local dir = vim.fn.stdpath("config")
-		local parser = dir.."/python.so"
-		pcall(vim.treesitter.language.add, "python", { path = parser })
-		if vim.fn.filereadable(parser) == 0 then
-			print("[Bootstrap] Building tree-sitter-python directly in config folder...")
-			local temp_clone_dir = dir.."/tmp_clone"
-			local compile_cmd = string.format(
-				"rm -rf '%s' && " ..
-				"git clone --depth=1 https://github.com/tree-sitter/tree-sitter-python.git '%s' && " ..
-				"cd '%s' && " ..
-				"cc -o '%s' -shared -fPIC -O2 src/parser.c src/scanner.c -Isrc && " ..
-				"rm -rf '%s'",
-				temp_clone_dir, temp_clone_dir, temp_clone_dir, parser, temp_clone_dir
-			)
-			vim.fn.jobstart(compile_cmd, {
-				on_exit = function(_, exit_code)
-					if exit_code == 0 then
-						print("[Bootstrap] Python parser successfully compiled!")
-						pcall(vim.treesitter.language.add, "python", { path = parser })
-						pcall(vim.treesitter.start, args.buf, "python")
-					end
-				end
-			})
-		end
-		local query_string = [[
-			((identifier) @constant.builtin (#any-of? @constant.builtin "__name__" "__main__" "__init__"))
-			((call
-			  function: (identifier) @function.builtin)
-			 (#match?
-			   @function.builtin
-			   "^(abs|all|any|ascii|bin|bool|breakpoint|bytearray|bytes|callable|chr|classmethod|compile|complex|delattr|dict|dir|divmod|enumerate|eval|exec|filter|float|format|frozenset|getattr|globals|hasattr|hash|help|hex|id|input|int|isinstance|issubclass|iter|len|list|locals|map|max|memoryview|min|next|object|oct|open|ord|pow|print|property|range|repr|reversed|round|set|setattr|slice|sorted|staticmethod|str|sum|super|tuple|type|vars|zip|__import__)$"))
-			(function_definition name: (identifier) @function.method)
-			(call function: (attribute attribute: (identifier) @function.call))
-			(call function: (identifier) @function.call)
-			(decorator) @function.call
-			(decorator (identifier) @function.call)
-			((identifier) @constructor (#match? @constructor "^[A-Z]"))
-			((identifier) @constant (#match? @constant "^[A-Z][A-Z_]*$"))
-			(attribute attribute: (identifier) @property)
-			(type (identifier) @type)
-			[ (none) (true) (false) ] @constant.builtin
-			[ (integer) (float) ] @number
-			(comment) @comment
-			(string) @string
-			(escape_sequence) @escape
-			(interpolation "{" @punctuation.special "}" @punctuation.special) @embedded
-			[
-			  "-" "-=" "!=" "*" "**" "**=" "*=" "/" "//" "//=" "/=" "&" "&=" "%" "%=" 
-			  "^" "^=" "+" "->" "+=" "<" "<<" "<<=" "<=" "<>" "=" ":=" "==" ">" ">=" 
-			  ">>" ">>=" "|" "|=" "~" "@=" "and" "in" "is" "not" "or" "is not" "not in"
-			 ] @operator
-			[
-			  "as" "assert" "async" "await" "break" "class" "continue" "def" "del" "elif" 
-			  "else" "except" "exec" "finally" "for" "from" "global" "if" "import" "lambda" 
-			  "nonlocal" "pass" "print" "raise" "return" "try" "while" "with" "yield" "match" "case"
-			] @keyword
-		]]
-		vim.treesitter.query.set("python", "highlights", query_string)
-		pcall(vim.treesitter.start, args.buf, "python")
-	end
-})
-function PyCtags()
-	local handle = io.popen("which ctags")
-	if handle == nil then return end
-	local ctags = vim.trim(handle:read("*a"))
-	handle:close()
-	if vim.fn.executable(ctags) == 0 then
-		print("Ctags doesn't exist on your machine!!")
-		return
-	end
-	handle = io.popen("which python3")
-	if handle == nil then return end
-	local python3 = vim.trim(handle:read("*a"))
-	handle:close()
-	if vim.fn.executable(python3) == 0 then
-		print("Python3 doesn't exist on your machine!!")
-		return
-	end
-	local file_path = vim.fn.expand("%:p:h")
-	handle = io.popen('python3 -c "import sys; print(\"\n\".join(sys.path))"')
-	if handle == nil then return end
-	if not handle then
-		return
-	end
-	local raw = handle:read("*a")
-	handle:close()
-	local include_dirs = {}
-	for _, line in ipairs(Helpers.split(raw, "\n")) do
-		local dir = vim.trim(line)
-		if dir ~= nil and dir ~= "" and vim.fn.isdirectory(dir) ~= 0 then
-			table.insert(include_dirs, dir)
-		end
-	end
-	if include_dirs == {} then
-		print("No python include paths found!!")
-		return
-	end
-	print("Generating tags...")
-	local cmd1 = ctags.." -R --languages=Python --python-kinds=+cfmi "..vim.fn.shellescape(file_path)..">/dev/null 2>&1"
-	local cmd2 = ctags.." -R --languages=Python --python-kinds=+cfmi -a "..table.concat(include_dirs, " ")..">/dev/null 2>&1"
-	vim.fn.system(cmd1)
-	if vim.v.shell_error ~= 0 then
-		print("Failed to generate Tags!!")
-		return
-	end
-	vim.fn.system(cmd2)
-	if vim.v.shell_error ~= 0 then
-		print("Failed to generate Tags!!")
-		return
-	end
-	print("Tags generated!")
+local universal_cache = {}
+function Tags.reset_cache()
+	universal_cache = {}
 end
-vim.api.nvim_create_user_command("Pyctags", function()
-	PyCtags()
-end, {})
-
-
--- Rust syntax highlighting
-local RSSyntaxGI = vim.api.nvim_create_augroup("RSSyntax", { clear = true })
-vim.api.nvim_create_autocmd({"FileType"}, {
-	group = RSSyntaxGI,
-	pattern = "rust",
-	callback = function(args)
-		vim.opt_local.expandtab = true
-		local dir = vim.fn.stdpath("config")
-		local parser = dir.."/rust.so"
-		pcall(vim.treesitter.language.add, "rust", { path = parser })
-		if vim.fn.filereadable(parser) == 0 then
-			print("[Bootstrap] Building tree-sitter-rust directly in config folder...")
-			local temp_clone_dir = dir.."/tmp_clone"
-			local compile_cmd = string.format(
-				"rm -rf '%s' && " ..
-				"git clone --depth=1 https://github.com/tree-sitter/tree-sitter-rust.git '%s' && " ..
-				"cd '%s' && " ..
-				"cc -o '%s' -shared -fPIC -O2 src/parser.c src/scanner.c -Isrc && " ..
-				"rm -rf '%s'",
-				temp_clone_dir, temp_clone_dir, temp_clone_dir, parser, temp_clone_dir
-			)
-			vim.fn.jobstart(compile_cmd, {
-				on_exit = function(_, exit_code)
-					if exit_code == 0 then
-						print("[Bootstrap] Rust parser successfully compiled!")
-						pcall(vim.treesitter.language.add, "rust", { path = parser })
-						pcall(vim.treesitter.start, args.buf, "rust")
-					end
-				end
-			})
-		end
-		local query_string= [[
-			(type_identifier) @type
-			(primitive_type) @type.builtin
-			(field_identifier) @property
-			((identifier) @constant
-			 (#match? @constant "^[A-Z][A-Z\\d_]+$"))
-			((identifier) @constructor
-			 (#match? @constructor "^[A-Z]"))
-			((scoped_identifier
-			  path: (identifier) @type)
-			 (#match? @type "^[A-Z]"))
-			((scoped_identifier
-			  path: (scoped_identifier
-				name: (identifier) @type))
-			 (#match? @type "^[A-Z]"))
-			((scoped_type_identifier
-			  path: (identifier) @type)
-			 (#match? @type "^[A-Z]"))
-			((scoped_type_identifier
-			  path: (scoped_identifier
-				name: (identifier) @type))
-			 (#match? @type "^[A-Z]"))
-			(struct_pattern
-			  type: (scoped_type_identifier
-				name: (type_identifier) @constructor))
-			(call_expression
-			  function: (identifier) @function.call)
-			(call_expression
-			  function: (field_expression
-				field: (field_identifier) @function.call))
-			(call_expression
-			  function: (scoped_identifier
-				"::"
-				name: (identifier) @function.call))
-			(generic_function
-			  function: (identifier) @function.call)
-			(generic_function
-			  function: (scoped_identifier
-				name: (identifier) @function.call))
-			(generic_function
-			  function: (field_expression
-				field: (field_identifier) @function.call))
-			(macro_invocation
-			  macro: (identifier) @function.macro
-			  "!" @function.macro)
-			(function_item (identifier) @function)
-			(function_signature_item (identifier) @function)
-			(line_comment) @comment
-			(block_comment) @comment
-			(line_comment (doc_comment)) @comment.documentation
-			(block_comment (doc_comment)) @comment.documentation
-			"(" @punctuation.bracket
-			")" @punctuation.bracket
-			"[" @punctuation.bracket
-			"]" @punctuation.bracket
-			"{" @punctuation.bracket
-			"}" @punctuation.bracket
-			(type_arguments
-			  "<" @punctuation.bracket
-			  ">" @punctuation.bracket)
-			(type_parameters
-			  "<" @punctuation.bracket
-			  ">" @punctuation.bracket)
-			"::" @punctuation.delimiter
-			":" @punctuation.delimiter
-			"." @punctuation.delimiter
-			"," @punctuation.delimiter
-			";" @punctuation.delimiter
-			(parameter (identifier) @variable.parameter)
-			(lifetime (identifier) @label)
-			[
-			  "as" "async" "await" "break" "const" "continue" "default"
-			  "dyn" "else" "enum" "extern" "fn" "for" "gen" "if" "impl"
-			  "in" "let" "loop" "macro_rules!" "match" "mod" "move" "pub"
-			  "raw" "ref" "return" "static" "struct" "trait" "type"
-			  "union" "unsafe" "use" "where" "while" "yield"
-			] @keyword
-			(crate) @keyword
-			(mutable_specifier) @keyword
-			(use_list (self) @keyword)
-			(scoped_use_list (self) @keyword)
-			(scoped_identifier (self) @keyword)
-			(super) @keyword
-			(self) @variable.builtin
-			(char_literal) @string
-			(string_literal) @string
-			(raw_string_literal) @string
-			(boolean_literal) @constant.builtin
-			(integer_literal) @constant.builtin
-			(float_literal) @constant.builtin
-			(escape_sequence) @escape
-			(attribute_item) @attribute
-			(inner_attribute_item) @attribute
-			[
-			  "+" "-" "*" "/" "%" "=" "==" "!=" "<" ">" "<=" ">="
-			  "&&" "||" "!" "&" "|" "^" "<<" ">>"
-			  "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>="
-			  "->" ".." "..."
-			] @operator
-			"*" @operator
-			"&" @operator
-			"'" @operator
-		]]
-		vim.treesitter.query.set("rust", "highlights", query_string)
-		pcall(vim.treesitter.start, args.buf, "rust")
+function Tags.is_universal_ctags(path)
+	if universal_cache[path] ~= nil then
+		return universal_cache[path]
 	end
-})
-
-
--- Markdown syntax highlighting
-local function apply_conceal(buf)
-	if not vim.api.nvim_buf_is_valid(buf) then return end
-	local ok, parser = pcall(vim.treesitter.get_parser, buf, "markdown")
-	if not ok or not parser then return end
-	parser:parse(true)
-	local ns = vim.api.nvim_create_namespace("mdview_conceal")
-	vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-	local block_query = vim.treesitter.query.parse("markdown", [[
-		(atx_heading (atx_h1_marker) @h)
-		(atx_heading (atx_h2_marker) @h)
-		(atx_heading (atx_h3_marker) @h)
-		(atx_heading (atx_h4_marker) @h)
-		(atx_heading (atx_h5_marker) @h)
-		(atx_heading (atx_h6_marker) @h)
-		(thematic_break) @line
-		(fenced_code_block (fenced_code_block_delimiter) @code_fence)
-	]])
-	local inline_query = vim.treesitter.query.parse("markdown_inline", [[
-		(strong_emphasis) @strong
-		(emphasis) @em
-		(code_span) @code
-	]])
-	parser:for_each_tree(function(tree, ltree)
-		local lang = ltree:lang()
-		if lang == "markdown" then
-			for id, node in block_query:iter_captures(tree:root(), buf) do
-				local name = block_query.captures[id]
-				local sr, sc, _, ec = node:range()
-				if name == "h" then
-					vim.api.nvim_buf_set_extmark(buf, ns, sr, sc, { end_col = ec + 1, conceal = "" })
-				elseif name == "code_fence" then
-					local line_text = vim.api.nvim_buf_get_lines(buf, sr, sr + 1, false)[1] or ""
-					local backticks_end = sc
-					while line_text:sub(backticks_end + 1, backticks_end + 1) == "`" do
-						backticks_end = backticks_end + 1
+	local ok, res = pcall(function()
+		return vim.system({ path, "--version" }, { text = true, timeout = 5000 }):wait(6000)
+	end)
+	local is_uc = ok and res ~= nil and res.code == 0
+		and Helpers.contains((res.stdout or "") .. (res.stderr or ""), "Universal Ctags")
+	universal_cache[path] = is_uc and true or false
+	return universal_cache[path]
+end
+local function ctags_names()
+	return Helpers.is_windows_host() and { "ctags.exe", "uctags.exe" } or { "ctags", "uctags", "universal-ctags" }
+end
+local function managed_ctags_path()
+	return Helpers.join_path(Helpers.get_bin_dir(), Helpers.is_windows_host() and "ctags.exe" or "ctags")
+end
+local function find_system_ctags()
+	local managed = managed_ctags_path()
+	if Helpers.is_executable_file(managed) and Tags.is_universal_ctags(managed) then
+		return managed
+	end
+	local seen = {}
+	local function consider(path)
+		local norm = Helpers.norm_path(path)
+		if seen[norm] then
+			return nil
+		end
+		seen[norm] = true
+		if Helpers.is_executable_file(norm) and Tags.is_universal_ctags(norm) then
+			return norm
+		end
+	end
+	for _, bin_name in ipairs(ctags_names()) do
+		local exepath = vim.fn.exepath(bin_name)
+		if exepath ~= "" then
+			local ok = consider(exepath)
+			if ok then
+				return ok
+			end
+		end
+	end
+	local sep = Helpers.path_sep()
+	for _, dir in ipairs(Helpers.split(vim.env.PATH or "", sep)) do
+		if dir ~= "" then
+			for _, bin_name in ipairs(ctags_names()) do
+				local ok = consider(Helpers.join_path(dir, bin_name))
+				if ok then
+					return ok
+				end
+			end
+		end
+	end
+	return nil
+end
+local function resolve_ctags_sync()
+	return find_system_ctags()
+end
+Tags.resolve_ctags_sync = resolve_ctags_sync
+local bootstrap_in_progress = false
+local bootstrap_waiters = {}
+function Tags._reset_state()
+	bootstrap_in_progress = false
+	bootstrap_waiters = {}
+end
+function Tags.bootstrap_ctags(on_complete)
+	local finish_cb = type(on_complete) == "function" and on_complete or function() end
+	local finished = false
+	local function finish(result)
+		if finished then
+			return result
+		end
+		finished = true
+		bootstrap_in_progress = false
+		local waiters = bootstrap_waiters
+		bootstrap_waiters = {}
+		pcall(finish_cb, result)
+		for _, cb in ipairs(waiters) do
+			pcall(cb, result)
+		end
+		return result
+	end
+	if bootstrap_in_progress then
+		vim.notify("Ctags bootstrap is already in progress.", vim.log.levels.WARN)
+		bootstrap_waiters[#bootstrap_waiters + 1] = finish_cb
+		return "running"
+	end
+	bootstrap_in_progress = true
+	local DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000
+	local EXTRACT_TIMEOUT_MS = 2 * 60 * 1000
+	local MIN_ARCHIVE_BYTES = 100 * 1024
+	local p = Helpers.get_platform()
+	local repos, rank_asset = Tags.asset_ranker(p)
+	if not repos then
+		vim.notify(rank_asset --[[@as string]], vim.log.levels.ERROR)
+		finish(nil)
+		return nil
+	end
+	local bin_name = "ctags" .. p.exe
+	local bin_dir = Helpers.get_bin_dir()
+	local stage_dir = Helpers.join_path(bin_dir, "_ctags_stage")
+	local final_bin = Helpers.join_path(bin_dir, bin_name)
+	local new_bin = Helpers.join_path(bin_dir, "ctags.new" .. p.exe)
+	local old_bin = Helpers.join_path(bin_dir, "ctags.old" .. p.exe)
+	Helpers.with_job_progress("Bootstrapping Universal Ctags", function(done)
+		local function fail(msg)
+			if finished then
+				return
+			end
+			pcall(Helpers.rm_rf, stage_dir)
+			pcall(vim.uv.fs_unlink, new_bin)
+			pcall(done, msg, vim.log.levels.ERROR)
+			finish(nil)
+		end
+		local function step(fn)
+			return vim.schedule_wrap(function(...)
+				if finished then
+					return
+				end
+				local ok, err = pcall(fn, ...)
+				if not ok then
+					fail("Unexpected error while bootstrapping ctags: " .. tostring(err))
+				end
+			end)
+		end
+		local function install(asset)
+			local asset_name = asset.name
+			Helpers.rm_rf(stage_dir)
+			local ok_mk, mk_err = Helpers.mkdir_p(stage_dir)
+			if not ok_mk then
+				fail("Failed to create staging directory: " .. tostring(mk_err))
+				return
+			end
+			local archive_path = Helpers.join_path(stage_dir, asset_name)
+			local extract_dir = Helpers.join_path(stage_dir, "out")
+			local ok_ex, ex_err = Helpers.mkdir_p(extract_dir)
+			if not ok_ex then
+				fail("Failed to create extraction directory: " .. tostring(ex_err))
+				return
+			end
+			Helpers.download_from_url(asset.browser_download_url, {
+				outpath = archive_path,
+				timeout = DOWNLOAD_TIMEOUT_MS,
+				min_size = MIN_ARCHIVE_BYTES,
+				allow_loopback_http = Tags.hooks.allow_loopback_http or nil,
+			}, step(function(dl_err)
+				if dl_err then
+					fail("Failed to download " .. asset_name .. ": " .. tostring(dl_err))
+					return
+				end
+				Helpers.extract_archive(archive_path, extract_dir, { timeout = EXTRACT_TIMEOUT_MS }, step(function(ext_err)
+					if ext_err then
+						fail("Failed to extract " .. asset_name .. ": " .. tostring(ext_err))
+						return
 					end
-					vim.api.nvim_buf_set_extmark(buf, ns, sr, sc, { end_col = backticks_end, conceal = "" })
-				elseif name == "line" then
-					local line_text = vim.api.nvim_buf_get_lines(buf, sr, sr + 1, false)[1] or ""
-					local actual_ec = string.len(line_text:gsub("%s+$", ""))
-					local win_width = vim.api.nvim_win_get_width(0)
-					local line_width = math.max(1, win_width - 6)
-					local dynamic_line = string.rep("─", line_width)
-					vim.api.nvim_buf_set_extmark(buf, ns, sr, sc, {
-						end_col = actual_ec,
-						conceal = "",
-						virt_text = { { dynamic_line, "Comment" } },
-						virt_text_pos = "inline",
-					})
-				end
+					local extracted_bin = Helpers.find_in_tree(extract_dir, bin_name)
+					if not extracted_bin then
+						fail("Could not find " .. bin_name .. " inside extracted archive.")
+						return
+					end
+					local ok_bin_dir, bin_dir_err = Helpers.mkdir_p(bin_dir)
+					if not ok_bin_dir then
+						fail("Failed to create bin directory: " .. tostring(bin_dir_err))
+						return
+					end
+					pcall(vim.uv.fs_unlink, new_bin)
+					local ok_copy, copy_err = vim.uv.fs_copyfile(extracted_bin, new_bin)
+					Helpers.rm_rf(stage_dir)
+					if not ok_copy then
+						fail("Failed to install ctags binary: " .. tostring(copy_err))
+						return
+					end
+					if not p.is_win then
+						pcall(vim.uv.fs_chmod, new_bin, 493) -- 0755
+					end
+					Helpers.verify_binary(new_bin, { "--version" }, { expect = "Universal Ctags" }, step(function(ok_ver, detail)
+						if not ok_ver then
+							fail("Installed ctags binary failed verification: " .. tostring(detail))
+							return
+						end
+						pcall(vim.uv.fs_unlink, old_bin)
+						local had_existing = Helpers.exists(final_bin)
+						if had_existing then
+							if p.is_win then
+								pcall(vim.uv.fs_chmod, final_bin, 438) -- 0666
+							end
+							local ok_bak = vim.uv.fs_rename(final_bin, old_bin)
+							if not ok_bak then
+								pcall(vim.uv.fs_unlink, final_bin)
+							end
+						end
+						local ok_mv, mv_err = vim.uv.fs_rename(new_bin, final_bin)
+						if not ok_mv then
+							if had_existing and Helpers.exists(old_bin) then
+								pcall(vim.uv.fs_rename, old_bin, final_bin)
+							end
+							fail("Failed to replace existing ctags binary: " .. tostring(mv_err))
+							return
+						end
+						pcall(vim.uv.fs_unlink, old_bin)
+						Tags.reset_cache()
+						Helpers.ensure_on_path(bin_dir)
+						finish(final_bin)
+						pcall(done, "Universal Ctags installed to " .. final_bin, vim.log.levels.INFO)
+					end))
+				end))
+			end))
+		end
+		local ok_start, start_err = pcall(Helpers.github_find_asset, {
+			repos = repos,
+			rank = rank_asset,
+			latest = false,
+			per_query = 4,
+			fetch = Tags.hooks.fetch,
+			not_found = "No prebuilt Universal Ctags asset found for this OS/arch.",
+		}, function(asset, err)
+			if not asset then
+				fail(err or "No prebuilt Universal Ctags asset found for this OS/arch.")
+				return
 			end
-		elseif lang == "markdown_inline" then
-			for id, node in inline_query:iter_captures(tree:root(), buf) do
-				local name = inline_query.captures[id]
-				local sr, sc, er, ec = node:range()
-				if name == "strong" or name == "em" then
-					local delim = (name == "strong") and 2 or 1
-					vim.api.nvim_buf_set_extmark(buf, ns, sr, sc, { end_col = sc + delim, conceal = "" })
-					vim.api.nvim_buf_set_extmark(buf, ns, er, ec - delim, { end_col = ec, conceal = "" })
-				end
-			end
+			install(asset)
+		end)
+		if not ok_start then
+			fail("Unexpected error while bootstrapping ctags: " .. tostring(start_err))
+		end
+	end)
+	return nil
+end
+---@param on_ready fun(bin: string|nil)
+function Tags.ensure_ctags(on_ready)
+	local cb = type(on_ready) == "function" and on_ready or function() end
+	local existing = resolve_ctags_sync()
+	if existing then
+		cb(existing)
+		return
+	end
+	Tags.bootstrap_ctags(function(bootstrapped_bin)
+		if bootstrapped_bin and Helpers.is_executable_file(bootstrapped_bin) then
+			cb(Helpers.norm_path(bootstrapped_bin))
+		else
+			cb(resolve_ctags_sync())
 		end
 	end)
 end
-local MDSyntaxGI = vim.api.nvim_create_augroup("MDSyntax", { clear = true })
-vim.api.nvim_create_autocmd({"FileType"}, {
-	group = MDSyntaxGI,
-	pattern = "markdown",
-	callback = function(args)
-		vim.opt_local.textwidth = 100
-		vim.opt_local.wrap = true
-		vim.opt_local.linebreak = true
-		vim.opt_local.conceallevel = 2
-		vim.opt_local.concealcursor = "nc"
-		vim.opt_local.list = false
-		vim.opt_local.colorcolumn = ""
-		vim.opt_local.spelllang = "en"
-		local dir = vim.fn.stdpath("config")
-		local md_parser = dir.."/markdown.so"
-		local mdi_parser = dir.."/markdown_inline.so"
-		pcall(vim.treesitter.language.add, "markdown", { path = md_parser })
-		pcall(vim.treesitter.language.add, "markdown_inline", { path = mdi_parser })
-	if vim.fn.filereadable(md_parser) == 0 or vim.fn.filereadable(mdi_parser) == 0 then
-			print("[Bootstrap] Building tree-sitter-markdown directly in config folder...")
-			local clone_dir = dir.."/tmp_clone_md"
-			local compile_cmd = string.format(
-				"rm -rf '%s' && " ..
-				"git clone --depth=1 https://github.com/tree-sitter-grammars/tree-sitter-markdown.git '%s' && " ..
-				"cc -o '%s' -shared -fPIC -O2 '%s/tree-sitter-markdown/src/parser.c' '%s/tree-sitter-markdown/src/scanner.c' -I'%s/tree-sitter-markdown/src' && " ..
-				"cc -o '%s' -shared -fPIC -O2 '%s/tree-sitter-markdown-inline/src/parser.c' '%s/tree-sitter-markdown-inline/src/scanner.c' -I'%s/tree-sitter-markdown-inline/src' && " ..
-				"rm -rf '%s'",
-				clone_dir, clone_dir,
-				md_parser, clone_dir, clone_dir, clone_dir,
-				mdi_parser, clone_dir, clone_dir, clone_dir,
-				clone_dir
-			)
-			vim.fn.jobstart(compile_cmd, {
-				on_exit = function(_, exit_code)
-					if exit_code == 0 then
-						print("[Bootstrap] Markdown parsers successfully compiled! Reopen the file.")
-						pcall(vim.treesitter.language.add, "markdown", { path = md_parser })
-						pcall(vim.treesitter.language.add, "markdown_inline", { path = mdi_parser })
-						pcall(vim.treesitter.start, args.buf, "markdown")
+function Tags.parse_include_dirs(text, exists)
+	exists = exists or Helpers.is_dir
+	local include_dirs, seen, in_includes = {}, {}, false
+	for _, line in ipairs(Helpers.split(text or "", "\n")) do
+		line = line:gsub("\r$", "")
+		if line:find("#include <...>", 1, true) then
+			in_includes = true
+		elseif in_includes then
+			if line:find("End of search list", 1, true) or not line:match("^%s") then
+				break
+			end
+			local cleaned = vim.trim(line):gsub("%s*%(framework directory%)$", "")
+			local dir = Helpers.norm_path(cleaned)
+			if dir ~= "" and not seen[dir] and exists(dir) then
+				seen[dir] = true
+				include_dirs[#include_dirs + 1] = dir
+			end
+		end
+	end
+	return include_dirs
+end
+function Tags.parse_msvc_include(value, exists)
+	exists = exists or Helpers.is_dir
+	local include_dirs, seen = {}, {}
+	for _, raw_dir in ipairs(Helpers.split(value or "", ";")) do
+		local dir = Helpers.norm_path(vim.trim(raw_dir))
+		if dir ~= "" and not seen[dir] and exists(dir) then
+			seen[dir] = true
+			include_dirs[#include_dirs + 1] = dir
+		end
+	end
+	return include_dirs
+end
+local function get_target_dir()
+	local buf_path = vim.api.nvim_buf_get_name(0)
+	if buf_path ~= "" then
+		local buf_dir = vim.fs.dirname(buf_path)
+		if buf_dir and buf_dir ~= "" and Helpers.is_dir(buf_dir) then
+			return Helpers.norm_path(buf_dir)
+		end
+	end
+	return Helpers.norm_path(vim.fn.getcwd())
+end
+local function run_ctags_passes(ctags_bin, cwd, primary_args, append_args, done)
+	local cmd1 = { ctags_bin }
+	vim.list_extend(cmd1, primary_args)
+	local ok1, err1 = pcall(vim.system, cmd1, { cwd = cwd, text = true }, vim.schedule_wrap(function(res1)
+		if res1.code ~= 0 then
+			local msg = vim.trim((res1.stderr or "") .. " " .. (res1.stdout or ""))
+			done(false, "Failed to generate tags" .. (msg ~= "" and (": " .. msg) or "."))
+			return
+		end
+		if not append_args then
+			done(true, nil)
+			return
+		end
+		local cmd2 = { ctags_bin }
+		vim.list_extend(cmd2, append_args)
+		local ok2, err2 = pcall(vim.system, cmd2, { cwd = cwd, text = true }, vim.schedule_wrap(function(res2)
+			if res2.code ~= 0 then
+				local msg = vim.trim((res2.stderr or "") .. " " .. (res2.stdout or ""))
+				done(false, "Failed to generate library/include tags" .. (msg ~= "" and (": " .. msg) or "."))
+				return
+			end
+			done(true, nil)
+		end))
+		if not ok2 then
+			done(false, "Failed to spawn ctags append pass: " .. tostring(err2))
+		end
+	end))
+	if not ok1 then
+		done(false, "Failed to spawn ctags: " .. tostring(err1))
+	end
+end
+function Tags.ctags()
+	local ctags = resolve_ctags_sync()
+	if not ctags then
+		vim.notify("Ctags not found; run :CtagsBootstrap or ensure Universal Ctags is on PATH.", vim.log.levels.WARN)
+		return
+	end
+	local compiler_exe, compiler_name = Helpers.find_c_compiler()
+	if not compiler_exe then
+		vim.notify("No C compiler found to detect include paths.", vim.log.levels.ERROR)
+		return
+	end
+	local target_dir = get_target_dir()
+	local function build_tags(include_dirs)
+		Helpers.with_job_progress("Generating C Tags", function(done)
+			local primary = { "-R", "--languages=C", "--c-kinds=+p", target_dir }
+			local secondary = nil
+			if #include_dirs > 0 then
+				secondary = { "-R", "--language-force=C", "--c-kinds=+p", "-a" }
+				vim.list_extend(secondary, include_dirs)
+			end
+			run_ctags_passes(ctags, target_dir, primary, secondary, function(ok, err)
+				if ok then
+					done("C tags generated in " .. target_dir, vim.log.levels.INFO)
+				else
+					done(err, vim.log.levels.ERROR)
+				end
+			end)
+		end)
+	end
+	if compiler_name == "cl" then
+		build_tags(Tags.parse_msvc_include(vim.env.INCLUDE))
+		return
+	end
+	local ok_spawn, spawn_err = pcall(vim.system, { compiler_exe, "-E", "-v", "-x", "c", "-" },
+		{ stdin = "", text = true, env = { LC_ALL = "C", LANG = "C" } },
+		vim.schedule_wrap(function(res)
+			build_tags(Tags.parse_include_dirs((res.stdout or "") .. "\n" .. (res.stderr or "")))
+		end))
+	if not ok_spawn then
+		vim.notify("Failed to run compiler probe: " .. tostring(spawn_err), vim.log.levels.ERROR)
+	end
+end
+function Tags.pytags()
+	local ctags = resolve_ctags_sync()
+	if not ctags then
+		vim.notify("Ctags not found; run :CtagsBootstrap or ensure Universal Ctags is on PATH.", vim.log.levels.WARN)
+		return
+	end
+	local python = Helpers.find_python()
+	if not python then
+		vim.notify("Python executable not found on PATH.", vim.log.levels.ERROR)
+		return
+	end
+	local target_dir = get_target_dir()
+	local ok_spawn, spawn_err = pcall(
+		vim.system,
+		{ python, "-c", "import sys; print('\\n'.join(p for p in sys.path if p))" },
+		{ text = true },
+		vim.schedule_wrap(function(res)
+			if res.code ~= 0 then
+				vim.notify("Failed to query Python sys.path.", vim.log.levels.ERROR)
+				return
+			end
+			local include_dirs = {}
+			local seen = {}
+			for _, line in ipairs(Helpers.split(res.stdout or "", "\n")) do
+				local dir = Helpers.norm_path(vim.trim(line))
+				if dir ~= "" and dir ~= target_dir and not seen[dir] and Helpers.is_dir(dir) then
+					seen[dir] = true
+					include_dirs[#include_dirs + 1] = dir
+				end
+			end
+			if #include_dirs == 0 then
+				vim.notify("No Python library include paths found.", vim.log.levels.WARN)
+				return
+			end
+			Helpers.with_job_progress("Generating Python Tags", function(done)
+				local primary = { "-R", "--languages=Python", "--python-kinds=+cfmi", target_dir }
+				local secondary = { "-R", "--languages=Python", "--python-kinds=+cfmi", "-a" }
+				vim.list_extend(secondary, include_dirs)
+				run_ctags_passes(ctags, target_dir, primary, secondary, function(ok, err)
+					if ok then
+						done("Python tags generated in " .. target_dir, vim.log.levels.INFO)
 					else
-						print("[Bootstrap] Markdown parser build failed (exit "..exit_code..")")
+						done(err, vim.log.levels.ERROR)
 					end
-				end
-			})
+				end)
+			end)
+		end)
+	)
+	if not ok_spawn then
+		vim.notify("Failed to query Python sys.path: " .. tostring(spawn_err), vim.log.levels.ERROR)
+	end
+end
+function Tags.setup()
+	local bin_dir = Helpers.get_bin_dir()
+	Helpers.ensure_on_path(bin_dir)
+	vim.api.nvim_create_user_command("CtagsBootstrap", function()
+		Tags.bootstrap_ctags()
+	end, {})
+	vim.api.nvim_create_user_command("Cctags", function()
+		Tags.ctags()
+	end, {})
+	vim.api.nvim_create_user_command("Pyctags", function()
+		Tags.pytags()
+	end, {})
+end
+Tags.setup()
+-- @#
+
+
+-- Syntax Highlighting
+local SyntaxHighlight = {}
+
+local function is_regular_file(path)
+	return Helpers.is_regular_file(path)
+end
+local function parser_ext_for_os(os_name)
+	if os_name == "Windows" then
+		return ".dll"
+	elseif os_name == "Mac" then
+		return ".dylib"
+	end
+	return ".so"
+end
+local function find_archive_root(extract_root)
+	if Helpers.is_dir(Helpers.join_path(extract_root, "src"))
+		or Helpers.is_dir(Helpers.join_path(extract_root, "tree-sitter-markdown"))
+	then
+		return extract_root
+	end
+	local req = vim.uv.fs_scandir(extract_root)
+	if not req then
+		return nil
+	end
+	while true do
+		local name, entry_type = vim.uv.fs_scandir_next(req)
+		if not name then
+			break
 		end
-		vim.treesitter.query.set("markdown", "highlights", [[
-			(atx_heading (atx_h1_marker)) @markup.heading.1
-			(atx_heading (atx_h2_marker)) @markup.heading.2
-			(atx_heading (atx_h3_marker)) @markup.heading.3
-			(atx_heading (atx_h4_marker)) @markup.heading.4
-			(atx_heading (atx_h5_marker)) @markup.heading.5
-			(atx_heading (atx_h6_marker)) @markup.heading.6
-			(fenced_code_block) @markup.raw.block
-			(block_quote) @markup.quote
-			(thematic_break) @punctuation.special
-			(list_marker_minus) @punctuation.special
-			(list_marker_plus) @punctuation.special
-			(list_marker_star) @punctuation.special
-		]])
-		vim.treesitter.query.set("markdown", "injections", [[
-			[(inline) (pipe_table_cell)] @injection.content
-			(#set! injection.language "markdown_inline")
-		]])
-		vim.treesitter.query.set("markdown_inline", "highlights", [[
-			(strong_emphasis) @markup.strong
-			(emphasis) @markup.italic
-			(strikethrough) @markup.strikethrough
-			(code_span) @markup.raw
-			(link_text) @markup.link.label
-			(link_destination) @markup.link.url
-			(uri_autolink) @markup.link.url
-		]])
-		local highlight = vim.api.nvim_set_hl
-		local colors = {
-			red = "#F7768E", green = "#9ECE6A", yellow = "#E0AF68",
-			blue = "#7AA2F7", magenta = "#BB9AF7", cyan = "#7DCFFF",
-			orange = "#FFB86C", grey = "#3B4261", bg_alt = "#171B26",
-			pink = "#F5C2E7",
+		local child = Helpers.join_path(extract_root, name)
+		if entry_type == "directory" or Helpers.is_dir(child) then
+			if Helpers.is_dir(Helpers.join_path(child, "src"))
+				or Helpers.is_dir(Helpers.join_path(child, "tree-sitter-markdown"))
+			then
+				return child
+			end
+		end
+	end
+	return nil
+end
+SyntaxHighlight.find_archive_root = find_archive_root
+SyntaxHighlight.parser_ext_for_os = parser_ext_for_os
+function SyntaxHighlight.build_compile_cmd(p, opts)
+	local parser_c = Helpers.join_path(opts.src_dir, "src", "parser.c")
+	local scanner_c = Helpers.join_path(opts.src_dir, "src", "scanner.c")
+	local inc_dir = Helpers.join_path(opts.src_dir, "src")
+	local cmd
+	if opts.compiler_name == "cl" then
+		local stage = (opts.stage_dir or vim.fs.dirname(opts.out_lib)):gsub("/", "\\")
+		cmd = {
+			opts.compiler_exe,
+			"/nologo",
+			"/O2",
+			"/MD",
+			"/LD",
+			"/I" .. inc_dir,
+			"/Fo" .. stage .. "\\",
+			parser_c,
 		}
-		highlight(0, "@markup.heading.1", { fg = colors.red,     bold = true })
-		highlight(0, "@markup.heading.2", { fg = colors.magenta,  bold = true })
-		highlight(0, "@markup.heading.3", { fg = colors.pink,  bold = true })
-		highlight(0, "@markup.heading.4", { fg = colors.green,   bold = true })
-		highlight(0, "@markup.heading.5", { fg = colors.cyan,    bold = true })
-		highlight(0, "@markup.heading.6", { fg = colors.orange, bold = true })
-		highlight(0, "@markup.strong", { fg = colors.orange, bold = true })
-		highlight(0, "@markup.italic", { fg = colors.yellow, italic = true })
-		highlight(0, "@markup.raw", { fg = colors.green, bg = colors.bg_alt })
-		highlight(0, "@markup.raw.block", { fg = colors.green, bg = colors.bg_alt })
-		highlight(0, "@markup.quote", { fg = colors.grey, italic = true })
-		highlight(0, "@markup.link.label", { fg = colors.blue, underline = true })
-		highlight(0, "@markup.link.url", { fg = colors.grey })
-		pcall(vim.treesitter.start, args.buf, "markdown")
-		apply_conceal(args.buf)
+		if opts.has_scanner then
+			cmd[#cmd + 1] = scanner_c
+		end
+		cmd[#cmd + 1] = "/Fe:" .. opts.out_lib
+		return cmd, opts.stage_dir
 	end
-})
-vim.api.nvim_create_autocmd({ "BufEnter" }, {
-	group = MDSyntaxGI,
-	pattern = "*",
-	callback = function()
-		if vim.bo.filetype == "markdown" then
-			apply_conceal(0)
+	cmd = { opts.compiler_exe, "-O2", "-shared" }
+	if not p.is_win then
+		cmd[#cmd + 1] = "-fPIC"
+	end
+	cmd[#cmd + 1] = "-I" .. inc_dir
+	cmd[#cmd + 1] = parser_c
+	if opts.has_scanner then
+		cmd[#cmd + 1] = scanner_c
+	end
+	if p.is_mac then
+		cmd[#cmd + 1] = "-undefined"
+		cmd[#cmd + 1] = "dynamic_lookup"
+	end
+	cmd[#cmd + 1] = "-o"
+	cmd[#cmd + 1] = opts.out_lib
+	return cmd, nil
+end
+local function compile_ts_library(compiler_exe, compiler_name, p, src_dir, out_lib, stage_dir, on_done)
+	local parser_c = Helpers.join_path(src_dir, "src", "parser.c")
+	if not is_regular_file(parser_c) then
+		on_done(false, "Missing src/parser.c in " .. src_dir)
+		return
+	end
+	local cmd, cwd = SyntaxHighlight.build_compile_cmd(p, {
+		compiler_exe = compiler_exe,
+		compiler_name = compiler_name,
+		src_dir = src_dir,
+		out_lib = out_lib,
+		has_scanner = is_regular_file(Helpers.join_path(src_dir, "src", "scanner.c")),
+		stage_dir = stage_dir,
+	})
+	local ok_comp, comp_err = pcall(vim.system, cmd, { text = true, timeout = 120000, cwd = cwd }, vim.schedule_wrap(function(res)
+		if res.code ~= 0 or not is_regular_file(out_lib) then
+			on_done(false, "Compiler failed (" .. tostring(res.code) .. "): " .. vim.trim((res.stderr or "") .. (res.stdout or "")))
+			return
 		end
-	end,
-})
-vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
-	group = MDSyntaxGI,
-	pattern = "*",
-	callback = function()
-		for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-			if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == "markdown" then
-				apply_conceal(buf)
-			end
-		end
-	end,
-})
-vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
-	group = MDSyntaxGI,
-	pattern = { "*.md", "*.markdown" },
-	callback = function(ev)
-		if vim.bo[ev.buf].filetype == "markdown" then
-			apply_conceal(ev.buf)
-		end
-	end,
-})
-
-
--- Netrw rendering
-local NetrwUI = {
-	ns = vim.api.nvim_create_namespace("netrw_connectors"),
-	has_inline = vim.fn.has("nvim-0.10") == 1,
+		on_done(true, nil)
+	end))
+	if not ok_comp then
+		on_done(false, "Failed to spawn compiler: " .. tostring(comp_err))
+	end
+end
+SyntaxHighlight.hooks = { allow_loopback_http = false }
+local ts_building = {}
+local ts_failed = {}
+local ts_waiters = {}
+function SyntaxHighlight.reset_failures()
+	ts_failed = {}
+end
+function SyntaxHighlight._reset_state()
+	ts_building, ts_failed, ts_waiters = {}, {}, {}
+end
+local TS_GRAMMAR_SPECS = {
+	python = {
+		url = "https://github.com/tree-sitter/tree-sitter-python/archive/refs/heads/master.tar.gz",
+		targets = {
+			{ lang = "python", subdir = "" },
+		},
+	},
+	rust = {
+		url = "https://github.com/tree-sitter/tree-sitter-rust/archive/refs/heads/master.tar.gz",
+		targets = {
+			{ lang = "rust", subdir = "" },
+		},
+	},
+	markdown = {
+		url = "https://github.com/tree-sitter-grammars/tree-sitter-markdown/archive/refs/heads/split_parser.tar.gz",
+		targets = {
+			{ lang = "markdown", subdir = "tree-sitter-markdown" },
+			{ lang = "markdown_inline", subdir = "tree-sitter-markdown-inline" },
+		},
+	},
 }
-local function read_netrw_var(buf, key)
-	local bval = vim.b[buf][key]
-	if bval ~= nil and bval ~= vim.NIL then
-		return bval
+SyntaxHighlight.TS_GRAMMAR_SPECS = TS_GRAMMAR_SPECS
+function SyntaxHighlight.ts_add(lang, opts)
+	local ok, res, err = pcall(vim.treesitter.language.add, lang, opts)
+	if not ok then
+		return false, tostring(res)
 	end
-	local gval = vim.g[key]
-	if gval ~= nil and gval ~= vim.NIL then
-		return gval
+	if res == nil and err ~= nil then
+		return false, tostring(err)
 	end
-	return nil
+	return true, nil
 end
-local function set_netrw_hl()
-	vim.api.nvim_set_hl(0, "NetrwSize", { fg = "#E0AF68" })
-	vim.api.nvim_set_hl(0, "NetrwConnector", { link = "Comment", default = true })
+function SyntaxHighlight.has_bundled_parser(lang)
+	return (SyntaxHighlight.ts_add(lang))
 end
-local function parse_netrw_line(line, depth_str)
-	local depth = 0
-	local rest = line
-	local step = #depth_str
-	while step > 0 and rest:sub(1, step) == depth_str do
-		depth = depth + 1
-		rest = rest:sub(step + 1)
+function SyntaxHighlight.bootstrap_parser(spec_name, on_done)
+	local cb = type(on_done) == "function" and on_done or function() end
+	local spec = TS_GRAMMAR_SPECS[spec_name]
+	if not spec then
+		cb(false, "Unsupported tree-sitter grammar: " .. tostring(spec_name)) ---@diagnostic disable-line: redundant-parameter
+		return
 	end
-	local name = rest:gsub("^%d+/?%s*", "")
-	name = name:gsub("%s*%->.*$", "")
-	local classify = vim.g.netrw_classify
-	if classify == nil or classify == vim.NIL or classify ~= 0 then
-		name = name:gsub("[/@%*=|]+%s*$", "")
-	else
-		name = name:gsub("/%s*$", "")
+	if ts_building[spec_name] then
+		ts_waiters[spec_name][#ts_waiters[spec_name] + 1] = cb
+		return
 	end
-	return depth, name
-end
-local function is_netrw_banner(line)
-	return line:match('^"[ =]') ~= nil
-end
-local function format_size(bytes)
-	local n = tonumber(bytes)
-	if not n or n < 0 then return "" end
-	local units = { "B", "K", "M", "G", "T" }
-	local i = 1
-	while n >= 1024 and i < #units do
-		n = n / 1024
-		i = i + 1
+	if ts_failed[spec_name] then
+		cb(false, ts_failed[spec_name] .. " (not retrying this session; restart Neovim or call require('syntax_highlighting').reset_failures())") ---@diagnostic disable-line: redundant-parameter
+		return
 	end
-	if i == 1 then
-		return string.format("%d%s", n, units[i])
+	ts_building[spec_name] = true
+	ts_waiters[spec_name] = { cb }
+	local function finish(ok, err)
+		ts_building[spec_name] = false
+		if not ok then
+			ts_failed[spec_name] = tostring(err)
+		end
+		local waiters = ts_waiters[spec_name] or {}
+		ts_waiters[spec_name] = {}
+		for _, fn in ipairs(waiters) do
+			pcall(fn, ok, err)
+		end
 	end
-	return string.format("%.1f%s", n, units[i])
-end
-local function format_time(epoch)
-	if not epoch or epoch < 0 then return "" end
-	local ok, formatted = pcall(os.date, "%Y-%m-%d %H:%M", epoch)
-	return (ok and type(formatted) == "string") and formatted or ""
-end
-local function get_buf_base_dir(buf, is_tree)
-	if is_tree then
-		for _, win in ipairs(vim.api.nvim_list_wins()) do
-			if vim.api.nvim_win_get_buf(win) == buf and vim.w[win] then
-				local treetop = vim.w[win].netrw_treetop
-				if treetop ~= nil and treetop ~= vim.NIL and treetop ~= "" then
-					return treetop
+	local p = Helpers.get_platform()
+	local os_name = p.os
+	local compiler_exe, compiler_name = Helpers.find_c_compiler(p)
+	if not compiler_exe then
+		finish(false, "No C compiler found to build tree-sitter-" .. spec_name .. ".")
+		return
+	end
+	local bin_dir = Helpers.get_bin_dir()
+	local ext = parser_ext_for_os(os_name)
+	local cache_root = Helpers.join_path(bin_dir, "_ts_" .. spec_name .. "_stage")
+	local archive_path = Helpers.join_path(cache_root, "tree-sitter-" .. spec_name .. ".tar.gz")
+	local extract_dir = Helpers.join_path(cache_root, "src")
+	Helpers.rm_rf(cache_root)
+	local ok_mk, mk_err = Helpers.mkdir_p(extract_dir)
+	if not ok_mk then
+		finish(false, "Failed to create build directory: " .. tostring(mk_err))
+		return
+	end
+	Helpers.download_from_url(spec.url, {
+		outpath = archive_path,
+		timeout = 120000,
+		min_size = 1024,
+		allow_loopback_http = SyntaxHighlight.hooks.allow_loopback_http or nil,
+	}, vim.schedule_wrap(function(dl_err)
+		if dl_err then
+			Helpers.rm_rf(cache_root)
+			finish(false, "Failed to download tree-sitter-" .. spec_name .. ": " .. tostring(dl_err))
+			return
+		end
+		Helpers.extract_archive(archive_path, extract_dir, { timeout = 120000 }, vim.schedule_wrap(function(ext_err)
+			if ext_err then
+				Helpers.rm_rf(cache_root)
+				finish(false, "Failed to extract tree-sitter-" .. spec_name .. ": " .. tostring(ext_err))
+				return
+			end
+			local repo_root = find_archive_root(extract_dir)
+			if not repo_root then
+				Helpers.rm_rf(cache_root)
+				finish(false, "Could not locate grammar source in tree-sitter-" .. spec_name .. " archive.")
+				return
+			end
+			local function build_next(idx)
+				local target = spec.targets[idx]
+				if not target then
+					Helpers.rm_rf(cache_root)
+					finish(true, nil)
+					return
 				end
-			end
-		end
-	end
-	local curdir = vim.b[buf].netrw_curdir
-	if curdir ~= nil and curdir ~= vim.NIL and curdir ~= "" then
-		return curdir
-	end
-	return nil
-end
-local function ensure_window_conceal(buf)
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		if vim.api.nvim_win_get_buf(win) == buf then
-			vim.wo[win].conceallevel = 2
-			vim.wo[win].concealcursor = "nvc"
-		end
-	end
-end
-function NetrwUI.render(buf)
-	if not vim.api.nvim_buf_is_valid(buf) then return end
-	if vim.bo[buf].filetype ~= "netrw" then return end
-	vim.api.nvim_buf_clear_namespace(buf, NetrwUI.ns, 0, -1)
-	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-	local count = #lines
-	if count == 0 then return end
-	local raw_depth = read_netrw_var(buf, "netrw_treedepthstring")
-	local depth_str = (type(raw_depth) == "string" and raw_depth ~= "") and raw_depth or "| "
-	local depth_step = #depth_str
-	local depths = {}
-	local names = {}
-	local has_tree_lines = false
-	for i = 1, count do
-		local d, name = parse_netrw_line(lines[i], depth_str)
-		depths[i] = d
-		names[i] = name
-		if d > 0 then has_tree_lines = true end
-	end
-	local is_last = {}
-	local active_depth = {}
-	for i = count, 1, -1 do
-		local d = depths[i]
-		for k, _ in pairs(active_depth) do
-			if k > d then
-				active_depth[k] = nil
-			end
-		end
-		if d > 0 then
-			is_last[i] = not active_depth[d]
-			active_depth[d] = true
-		end
-	end
-	local sort_mode = tostring(read_netrw_var(buf, "netrw_sort_by") or "name"):lower()
-	local is_size = sort_mode:sub(1, 1) == "s"
-	local is_time = sort_mode:sub(1, 1) == "t"
-	local liststyle = tonumber(read_netrw_var(buf, "netrw_liststyle")) or 0
-	local is_tree = (liststyle == 3) or has_tree_lines
-	local base_dir = get_buf_base_dir(buf, is_tree)
-	local show_meta = (is_size or is_time)
-		and base_dir ~= nil
-		and (liststyle == 0 or liststyle == 3)
-	local branch_stack = {}
-	local dir_stack = {}
-	local slice_unpack = table.unpack or unpack
-	local uv = vim.uv or vim.loop
-	local virt_pos = NetrwUI.has_inline and "inline" or "overlay"
-	local conceal_val = NetrwUI.has_inline and "" or nil
-	local leaf_last = NetrwUI.has_inline and "╰▸ " or "╰─"
-	local leaf_mid = NetrwUI.has_inline and "├▸ " or "├─"
-	for i = 1, count do
-		local line = lines[i]
-		local d = depths[i]
-		local name = names[i]
-		if d > 0 then
-			local prefix_parts = {}
-			for k = 1, d - 1 do
-				prefix_parts[k] = branch_stack[k] and "│ " or "  "
-			end
-			prefix_parts[d] = is_last[i] and leaf_last or leaf_mid
-			branch_stack[d] = not is_last[i]
-			vim.api.nvim_buf_set_extmark(buf, NetrwUI.ns, i - 1, 0, {
-				end_col = math.min(d * depth_step, #line),
-				conceal = conceal_val,
-				virt_text = { { table.concat(prefix_parts), "NetrwConnector" } },
-				virt_text_pos = virt_pos,
-				strict = false,
-			})
-			for k = 1, d - 1 do
-				if dir_stack[k] == nil then
-					dir_stack[k] = ""
-				end
-			end
-			dir_stack[d] = name
-			for k = d + 1, #dir_stack do
-				dir_stack[k] = nil
-			end
-		else
-			branch_stack = {}
-			dir_stack = {}
-		end
-		if show_meta and not is_netrw_banner(line) and name ~= "" and name ~= "." and name ~= ".." then
-			local full_path = nil
-			if d > 0 then
-				full_path = Helpers.join_path(base_dir, slice_unpack(dir_stack, 1, d))
-			elseif is_tree then
-				full_path = Helpers.norm_path(base_dir)
-			else
-				full_path = Helpers.join_path(base_dir, name)
-			end
-			if full_path and full_path ~= "" then
-				local st = Helpers.stat(full_path) or (uv and uv.fs_lstat and uv.fs_lstat(full_path))
-				if st then
-					local formatted = ""
-					if is_size and st.type == "file" then
-						formatted = "  " .. format_size(st.size)
-					elseif is_time and st.mtime then
-						formatted = "  " .. format_time(st.mtime.sec)
+				local src_dir = (target.subdir ~= "") and Helpers.join_path(repo_root, target.subdir) or repo_root
+				local staged_lib = Helpers.join_path(cache_root, target.lang .. ext)
+				local final_lib = Helpers.join_path(bin_dir, target.lang .. ext)
+				local old_lib = Helpers.join_path(bin_dir, target.lang .. ".old" .. ext)
+				compile_ts_library(compiler_exe, compiler_name, p, src_dir, staged_lib, cache_root, function(ok_build, build_err)
+					if not ok_build then
+						Helpers.rm_rf(cache_root)
+						finish(false, build_err)
+						return
 					end
-					if formatted ~= "" then
-						vim.api.nvim_buf_set_extmark(buf, NetrwUI.ns, i - 1, 0, {
-							virt_text = { { formatted, "NetrwSize" } },
-							virt_text_pos = "eol",
-							strict = false,
+					pcall(vim.uv.fs_unlink, old_lib)
+					if Helpers.exists(final_lib) then
+						local ok_bak = vim.uv.fs_rename(final_lib, old_lib)
+						if not ok_bak then
+							pcall(vim.uv.fs_unlink, final_lib)
+						end
+					end
+					local ok_copy, copy_err = vim.uv.fs_copyfile(staged_lib, final_lib)
+					if not ok_copy then
+						if Helpers.exists(old_lib) then
+							pcall(vim.uv.fs_rename, old_lib, final_lib)
+						end
+						Helpers.rm_rf(cache_root)
+						finish(false, "Failed to install " .. target.lang .. " parser: " .. tostring(copy_err))
+						return
+					end
+					pcall(vim.uv.fs_unlink, old_lib)
+					build_next(idx + 1)
+				end)
+			end
+			build_next(1)
+		end))
+	end))
+end
+local PYTHON_HIGHLIGHT_QUERY = [[
+	((identifier) @constant.builtin (#any-of? @constant.builtin "__name__" "__main__" "__init__"))
+	((call
+	  function: (identifier) @function.builtin)
+	 (#match?
+	   @function.builtin
+	   "^(abs|all|any|ascii|bin|bool|breakpoint|bytearray|bytes|callable|chr|classmethod|compile|complex|delattr|dict|dir|divmod|enumerate|eval|exec|filter|float|format|frozenset|getattr|globals|hasattr|hash|help|hex|id|input|int|isinstance|issubclass|iter|len|list|locals|map|max|memoryview|min|next|object|oct|open|ord|pow|print|property|range|repr|reversed|round|set|setattr|slice|sorted|staticmethod|str|sum|super|tuple|type|vars|zip|__import__)$"))
+	(function_definition name: (identifier) @function.method)
+	(call function: (attribute attribute: (identifier) @function.call))
+	(call function: (identifier) @function.call)
+	(decorator) @function.call
+	(decorator (identifier) @function.call)
+	((identifier) @constructor (#match? @constructor "^[A-Z]"))
+	((identifier) @constant (#match? @constant "^[A-Z][A-Z_]*$"))
+	(attribute attribute: (identifier) @property)
+	(type (identifier) @type)
+	[ (none) (true) (false) ] @constant.builtin
+	[ (integer) (float) ] @number
+	(comment) @comment
+	(string) @string
+	(escape_sequence) @escape
+	(interpolation "{" @punctuation.special "}" @punctuation.special) @embedded
+	[
+	  "-" "-=" "!=" "*" "**" "**=" "*=" "/" "//" "//=" "/=" "&" "&=" "%" "%="
+	  "^" "^=" "+" "->" "+=" "<" "<<" "<<=" "<=" "<>" "=" ":=" "==" ">" ">="
+	  ">>" ">>=" "|" "|=" "~" "@=" "and" "in" "is" "not" "or" "is not" "not in"
+	 ] @operator
+	[
+	  "as" "assert" "async" "await" "break" "class" "continue" "def" "del" "elif"
+	  "else" "except" "exec" "finally" "for" "from" "global" "if" "import" "lambda"
+	  "nonlocal" "pass" "print" "raise" "return" "try" "while" "with" "yield" "match" "case"
+	] @keyword
+]]
+local RUST_HIGHLIGHT_QUERY = [[
+	(type_identifier) @type
+	(primitive_type) @type.builtin
+	(field_identifier) @property
+	((identifier) @constant
+	 (#match? @constant "^[A-Z][A-Z\d_]+$"))
+	((identifier) @constructor
+	 (#match? @constructor "^[A-Z]"))
+	((scoped_identifier
+	  path: (identifier) @type)
+	 (#match? @type "^[A-Z]"))
+	((scoped_identifier
+	  path: (scoped_identifier
+		name: (identifier) @type))
+	 (#match? @type "^[A-Z]"))
+	((scoped_type_identifier
+	  path: (identifier) @type)
+	 (#match? @type "^[A-Z]"))
+	((scoped_type_identifier
+	  path: (scoped_identifier
+		name: (identifier) @type))
+	 (#match? @type "^[A-Z]"))
+	(struct_pattern
+	  type: (scoped_type_identifier
+		name: (type_identifier) @constructor))
+	(call_expression
+	  function: (identifier) @function.call)
+	(call_expression
+	  function: (field_expression
+		field: (field_identifier) @function.call))
+	(call_expression
+	  function: (scoped_identifier
+		"::"
+		name: (identifier) @function.call))
+	(generic_function
+	  function: (identifier) @function.call)
+	(generic_function
+	  function: (scoped_identifier
+		name: (identifier) @function.call))
+	(generic_function
+	  function: (field_expression
+		field: (field_identifier) @function.call))
+	(macro_invocation
+	  macro: (identifier) @function.macro
+	  "!" @function.macro)
+	(function_item (identifier) @function)
+	(function_signature_item (identifier) @function)
+	(line_comment) @comment
+	(block_comment) @comment
+	(line_comment (doc_comment)) @comment.documentation
+	(block_comment (doc_comment)) @comment.documentation
+	"(" @punctuation.bracket
+	")" @punctuation.bracket
+	"[" @punctuation.bracket
+	"]" @punctuation.bracket
+	"{" @punctuation.bracket
+	"}" @punctuation.bracket
+	(type_arguments
+	  "<" @punctuation.bracket
+	  ">" @punctuation.bracket)
+	(type_parameters
+	  "<" @punctuation.bracket
+	  ">" @punctuation.bracket)
+	"::" @punctuation.delimiter
+	":" @punctuation.delimiter
+	"." @punctuation.delimiter
+	"," @punctuation.delimiter
+	";" @punctuation.delimiter
+	(parameter (identifier) @variable.parameter)
+	(lifetime (identifier) @label)
+	[
+	  "as" "async" "await" "break" "const" "continue" "default"
+	  "dyn" "else" "enum" "extern" "fn" "for" "gen" "if" "impl"
+	  "in" "let" "loop" "macro_rules!" "match" "mod" "move" "pub"
+	  "raw" "ref" "return" "static" "struct" "trait" "type"
+	  "union" "unsafe" "use" "where" "while" "yield"
+	] @keyword
+	(crate) @keyword
+	(mutable_specifier) @keyword
+	(use_list (self) @keyword)
+	(scoped_use_list (self) @keyword)
+	(scoped_identifier (self) @keyword)
+	(super) @keyword
+	(self) @variable.builtin
+	(char_literal) @string
+	(string_literal) @string
+	(raw_string_literal) @string
+	(boolean_literal) @constant.builtin
+	(integer_literal) @constant.builtin
+	(float_literal) @constant.builtin
+	(escape_sequence) @escape
+	(attribute_item) @attribute
+	(inner_attribute_item) @attribute
+	[
+	  "+" "-" "*" "/" "%" "=" "==" "!=" "<" ">" "<=" ">="
+	  "&&" "||" "!" "&" "|" "^" "<<" ">>"
+	  "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>="
+	  "->" ".." "..."
+	] @operator
+	"*" @operator
+	"&" @operator
+	"'" @operator
+]]
+local MARKDOWN_HIGHLIGHT_QUERY = [[
+	(atx_heading (atx_h1_marker)) @markup.heading.1
+	(atx_heading (atx_h2_marker)) @markup.heading.2
+	(atx_heading (atx_h3_marker)) @markup.heading.3
+	(atx_heading (atx_h4_marker)) @markup.heading.4
+	(atx_heading (atx_h5_marker)) @markup.heading.5
+	(atx_heading (atx_h6_marker)) @markup.heading.6
+	(fenced_code_block) @markup.raw.block
+	(block_quote) @markup.quote
+	(thematic_break) @punctuation.special
+	(list_marker_minus) @punctuation.special
+	(list_marker_plus) @punctuation.special
+	(list_marker_star) @punctuation.special
+]]
+local MARKDOWN_INJECTION_QUERY = [[
+	[(inline) (pipe_table_cell)] @injection.content
+	(#set! injection.language "markdown_inline")
+]]
+local MARKDOWN_INLINE_HIGHLIGHT_QUERY = [[
+	(strong_emphasis) @markup.strong
+	(emphasis) @markup.italic
+	(strikethrough) @markup.strikethrough
+	(code_span) @markup.raw
+	(link_text) @markup.link.label
+	(link_destination) @markup.link.url
+	(uri_autolink) @markup.link.url
+]]
+local MD_CONCEAL_BLOCK_QUERY = [[
+	(atx_heading (atx_h1_marker) @h)
+	(atx_heading (atx_h2_marker) @h)
+	(atx_heading (atx_h3_marker) @h)
+	(atx_heading (atx_h4_marker) @h)
+	(atx_heading (atx_h5_marker) @h)
+	(atx_heading (atx_h6_marker) @h)
+	(thematic_break) @line
+	(fenced_code_block (fenced_code_block_delimiter) @code_fence)
+]]
+local MD_CONCEAL_INLINE_QUERY = [[
+	(strong_emphasis) @strong
+	(emphasis) @em
+	(code_span) @code
+]]
+SyntaxHighlight.queries = {
+	python = PYTHON_HIGHLIGHT_QUERY,
+	rust = RUST_HIGHLIGHT_QUERY,
+	markdown_highlights = MARKDOWN_HIGHLIGHT_QUERY,
+	markdown_injections = MARKDOWN_INJECTION_QUERY,
+	markdown_inline_highlights = MARKDOWN_INLINE_HIGHLIGHT_QUERY,
+	md_conceal_block = MD_CONCEAL_BLOCK_QUERY,
+	md_conceal_inline = MD_CONCEAL_INLINE_QUERY,
+}
+local md_conceal_ns = vim.api.nvim_create_namespace("mdview_conceal")
+local cached_md_block_query = nil
+local cached_md_inline_query = nil
+local function apply_markdown_highlights()
+	local highlight = vim.api.nvim_set_hl
+	local colors = {
+		red = "#F7768E",
+		green = "#9ECE6A",
+		yellow = "#E0AF68",
+		blue = "#7AA2F7",
+		magenta = "#BB9AF7",
+		cyan = "#7DCFFF",
+		orange = "#FFB86C",
+		grey = "#3B4261",
+		bg_alt = "#171B26",
+		pink = "#F5C2E7",
+	}
+	highlight(0, "@markup.heading.1", { fg = colors.red, bold = true })
+	highlight(0, "@markup.heading.2", { fg = colors.magenta, bold = true })
+	highlight(0, "@markup.heading.3", { fg = colors.pink, bold = true })
+	highlight(0, "@markup.heading.4", { fg = colors.green, bold = true })
+	highlight(0, "@markup.heading.5", { fg = colors.cyan, bold = true })
+	highlight(0, "@markup.heading.6", { fg = colors.orange, bold = true })
+	highlight(0, "@markup.strong", { fg = colors.orange, bold = true })
+	highlight(0, "@markup.italic", { fg = colors.yellow, italic = true })
+	highlight(0, "@markup.raw", { fg = colors.green, bg = colors.bg_alt })
+	highlight(0, "@markup.raw.block", { fg = colors.green, bg = colors.bg_alt })
+	highlight(0, "@markup.quote", { fg = colors.grey, italic = true })
+	highlight(0, "@markup.link.label", { fg = colors.blue, underline = true })
+	highlight(0, "@markup.link.url", { fg = colors.grey })
+end
+local function apply_conceal(buf)
+	if not buf or buf == 0 then
+		buf = vim.api.nvim_get_current_buf()
+	end
+	if not vim.api.nvim_buf_is_valid(buf) then
+		return
+	end
+	local ok_parser, parser = pcall(vim.treesitter.get_parser, buf, "markdown")
+	if not ok_parser or not parser then
+		return
+	end
+	if not cached_md_block_query then
+		local ok_bq, bq = pcall(vim.treesitter.query.parse, "markdown", MD_CONCEAL_BLOCK_QUERY)
+		if not ok_bq then
+			return
+		end
+		cached_md_block_query = bq
+	end
+	if not cached_md_inline_query then
+		local ok_iq, iq = pcall(vim.treesitter.query.parse, "markdown_inline", MD_CONCEAL_INLINE_QUERY)
+		if not ok_iq then
+			return
+		end
+		cached_md_inline_query = iq
+	end
+	pcall(function()
+		parser:parse(true)
+	end)
+	vim.api.nvim_buf_clear_namespace(buf, md_conceal_ns, 0, -1)
+	local win = vim.fn.bufwinid(buf)
+	local win_width = (win ~= -1) and vim.api.nvim_win_get_width(win) or vim.api.nvim_win_get_width(0)
+	local line_width = math.max(1, win_width - 6)
+	local dynamic_line = string.rep("─", line_width)
+	local line_count = vim.api.nvim_buf_line_count(buf)
+	parser:for_each_tree(function(tree, ltree)
+		local lang = ltree:lang()
+		if lang == "markdown" then
+			for id, node in cached_md_block_query:iter_captures(tree:root(), buf) do
+				local name = cached_md_block_query.captures[id]
+				local sr, sc, _, ec = node:range()
+				if sr < line_count then
+					local line_text = vim.api.nvim_buf_get_lines(buf, sr, sr + 1, false)[1] or ""
+					local line_len = #line_text
+					if name == "h" then
+						local end_col = math.min(ec + 1, line_len)
+						if sc < end_col then
+							pcall(vim.api.nvim_buf_set_extmark, buf, md_conceal_ns, sr, sc, {
+								end_col = end_col,
+								conceal = "",
+							})
+						end
+					elseif name == "code_fence" then
+						local backticks_end = sc
+						local ch = line_text:sub(sc + 1, sc + 1)
+						if ch == "`" or ch == "~" then
+							while line_text:sub(backticks_end + 1, backticks_end + 1) == ch do
+								backticks_end = backticks_end + 1
+							end
+						end
+						if sc < backticks_end then
+							pcall(vim.api.nvim_buf_set_extmark, buf, md_conceal_ns, sr, sc, {
+								end_col = backticks_end,
+								conceal = "",
+							})
+						end
+					elseif name == "line" then
+						local actual_ec = #(line_text:gsub("%s+$", ""))
+						if sc < actual_ec then
+							pcall(vim.api.nvim_buf_set_extmark, buf, md_conceal_ns, sr, sc, {
+								end_col = actual_ec,
+								conceal = "",
+								virt_text = { { dynamic_line, "Comment" } },
+								virt_text_pos = "inline",
+							})
+						end
+					end
+				end
+			end
+		elseif lang == "markdown_inline" then
+			for id, node in cached_md_inline_query:iter_captures(tree:root(), buf) do
+				local name = cached_md_inline_query.captures[id]
+				local sr, sc, er, ec = node:range()
+				if (name == "strong" or name == "em") and sr < line_count and er < line_count then
+					local delim = (name == "strong") and 2 or 1
+					local start_line = vim.api.nvim_buf_get_lines(buf, sr, sr + 1, false)[1] or ""
+					local end_line = vim.api.nvim_buf_get_lines(buf, er, er + 1, false)[1] or ""
+					local open_end = math.min(sc + delim, #start_line)
+					local close_start = math.max(0, ec - delim)
+					local close_end = math.min(ec, #end_line)
+					if sc < open_end then
+						pcall(vim.api.nvim_buf_set_extmark, buf, md_conceal_ns, sr, sc, {
+							end_col = open_end,
+							conceal = "",
+						})
+					end
+					if close_start < close_end then
+						pcall(vim.api.nvim_buf_set_extmark, buf, md_conceal_ns, er, close_start, {
+							end_col = close_end,
+							conceal = "",
 						})
 					end
 				end
 			end
 		end
-	end
+	end)
 end
-function NetrwUI.render_all()
-	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == "netrw" then
-			NetrwUI.render(buf)
-		end
-	end
-end
-function NetrwUI.setup()
-	local group = vim.api.nvim_create_augroup("NetrwSyntax", { clear = true })
-	set_netrw_hl()
-	vim.api.nvim_create_autocmd("ColorScheme", {
-		group = group,
-		pattern = "*",
-		callback = set_netrw_hl,
+local function setup_compiled_language(group_name, lang, display_name, query_string)
+	local augroup = vim.api.nvim_create_augroup(group_name, { clear = true })
+	vim.api.nvim_create_autocmd("FileType", {
+		group = augroup,
+		pattern = lang,
+		callback = function()
+			vim.opt_local.expandtab = true
+			local os_name = Helpers.get_os()
+			local parser = Helpers.join_path(Helpers.get_bin_dir(), lang .. parser_ext_for_os(os_name))
+			pcall(vim.treesitter.query.set, lang, "highlights", query_string)
+			local function attach_all_buffers()
+				local ok_add, add_err = SyntaxHighlight.ts_add(lang, { path = parser })
+				if not ok_add then
+					vim.notify("[Bootstrap] Cannot load " .. lang .. " parser: " .. tostring(add_err), vim.log.levels.WARN)
+					return
+				end
+				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+					if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == lang then
+						pcall(vim.treesitter.start, buf, lang)
+					end
+				end
+			end
+			if is_regular_file(parser) then
+				attach_all_buffers()
+				return
+			end
+			vim.notify("[Bootstrap] Building tree-sitter-" .. lang .. " parser...", vim.log.levels.INFO)
+			SyntaxHighlight.bootstrap_parser(lang, function(ok, err)
+				if ok then
+					vim.notify("[Bootstrap] " .. display_name .. " parser compiled and loaded!", vim.log.levels.INFO)
+					attach_all_buffers()
+				else
+					vim.notify("[Bootstrap] " .. tostring(err), vim.log.levels.WARN)
+				end
+			end)
+		end,
 	})
-	vim.api.nvim_create_autocmd({ "FileType", "BufWinEnter", "BufEnter", "TextChanged" }, {
-		group = group,
+end
+local function setup_markdown_syntax()
+	local augroup = vim.api.nvim_create_augroup("MDSyntax", { clear = true })
+	vim.api.nvim_create_autocmd("ColorScheme", {
+		group = augroup,
+		callback = apply_markdown_highlights,
+	})
+	vim.api.nvim_create_autocmd("FileType", {
+		group = augroup,
+		pattern = "markdown",
+		callback = function()
+			vim.opt_local.textwidth = 100
+			vim.opt_local.wrap = true
+			vim.opt_local.linebreak = true
+			vim.opt_local.conceallevel = 2
+			vim.opt_local.concealcursor = "nc"
+			vim.opt_local.list = false
+			vim.opt_local.colorcolumn = ""
+			vim.opt_local.spelllang = "en"
+			apply_markdown_highlights()
+			pcall(vim.treesitter.query.set, "markdown", "highlights", MARKDOWN_HIGHLIGHT_QUERY)
+			pcall(vim.treesitter.query.set, "markdown", "injections", MARKDOWN_INJECTION_QUERY)
+			pcall(vim.treesitter.query.set, "markdown_inline", "highlights", MARKDOWN_INLINE_HIGHLIGHT_QUERY)
+			local os_name = Helpers.get_os()
+			local ext = parser_ext_for_os(os_name)
+			local bin_dir = Helpers.get_bin_dir()
+			local md_parser = Helpers.join_path(bin_dir, "markdown" .. ext)
+			local mdi_parser = Helpers.join_path(bin_dir, "markdown_inline" .. ext)
+			local function attach_all_markdown_buffers()
+				local ok_md, md_err = SyntaxHighlight.ts_add("markdown", { path = md_parser })
+				local ok_mdi, mdi_err = SyntaxHighlight.ts_add("markdown_inline", { path = mdi_parser })
+				if not (ok_md and ok_mdi) then
+					vim.notify("[Bootstrap] Cannot load markdown parsers: " .. tostring(md_err or mdi_err), vim.log.levels.WARN)
+					return
+				end
+				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+					if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "markdown" then
+						pcall(vim.treesitter.start, buf, "markdown")
+						apply_conceal(buf)
+					end
+				end
+			end
+			if is_regular_file(md_parser) and is_regular_file(mdi_parser) then
+				attach_all_markdown_buffers()
+				return
+			end
+			if SyntaxHighlight.has_bundled_parser("markdown") and SyntaxHighlight.has_bundled_parser("markdown_inline") then
+				for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+					if vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype == "markdown" then
+						pcall(vim.treesitter.start, buf, "markdown")
+						apply_conceal(buf)
+					end
+				end
+				return
+			end
+			vim.notify("[Bootstrap] Building tree-sitter-markdown parsers...", vim.log.levels.INFO)
+			SyntaxHighlight.bootstrap_parser("markdown", function(ok, err)
+				if ok then
+					vim.notify("[Bootstrap] Markdown parsers compiled and loaded!", vim.log.levels.INFO)
+					attach_all_markdown_buffers()
+				else
+					vim.notify("[Bootstrap] " .. tostring(err), vim.log.levels.WARN)
+				end
+			end)
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufEnter", {
+		group = augroup,
 		pattern = "*",
-		callback = function(args)
-			if vim.bo[args.buf].filetype == "netrw" then
-				ensure_window_conceal(args.buf)
-				NetrwUI.render(args.buf)
+		callback = function(ev)
+			if vim.bo[ev.buf].filetype == "markdown" then
+				apply_conceal(ev.buf)
 			end
 		end,
 	})
-	vim.api.nvim_create_autocmd({ "FocusGained", "WinResized", "VimResized" }, {
-		group = group,
+	vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+		group = augroup,
 		pattern = "*",
-		callback = NetrwUI.render_all,
+		callback = function()
+			for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+				if vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].filetype == "markdown" then
+					apply_conceal(buf)
+				end
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave" }, {
+		group = augroup,
+		pattern = "*",
+		callback = function(ev)
+			if vim.bo[ev.buf].filetype == "markdown" then
+				apply_conceal(ev.buf)
+			end
+		end,
 	})
 end
-NetrwUI.setup()
-_G.NetrwUI = NetrwUI
+function SyntaxHighlight.setup()
+	Helpers.get_bin_dir()
+	local c_syntax_augroup = vim.api.nvim_create_augroup("CSyntax", { clear = true })
+	vim.api.nvim_create_autocmd("FileType", {
+		group = c_syntax_augroup,
+		pattern = "c",
+		callback = function(args)
+			pcall(vim.treesitter.start, args.buf, "c")
+		end,
+	})
+	setup_compiled_language("PYSyntax", "python", "Python", PYTHON_HIGHLIGHT_QUERY)
+	setup_compiled_language("RSSyntax", "rust", "Rust", RUST_HIGHLIGHT_QUERY)
+	setup_markdown_syntax()
+end
+SyntaxHighlight.setup()
+-- @#
 
 
 -- Auto-pairs
-PairsV = vim.api.nvim_create_augroup("Pairs", { clear = true })
-vim.api.nvim_create_autocmd({"FileType"}, {
-	group = PairsV,
-	pattern = { "c", "python", "lua", "vim", "rust", "go" },
-	callback = function()
-		vim.keymap.set("i", "(", "()<Left>", { buffer = 0, silent = true })
-		vim.keymap.set("i", "[", "[]<Left>", { buffer = 0, silent = true })
-		vim.keymap.set("i", "{", "{}<Left>", { buffer = 0, silent = true })
-		vim.keymap.set("i", "\"", "\"\"<Left>", { buffer = 0, silent = true })
-		vim.keymap.set("i", "'", "''<Left>", { buffer = 0, silent = true })
-		vim.keymap.set("i", ")", "getline('.')[col('.')-1] == ')' ? '<Right>' : ')'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
-		vim.keymap.set("i", "]", "getline('.')[col('.')-1] == ']' ? '<Right>' : ']'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
-		vim.keymap.set("i", "}", "getline('.')[col('.')-1] == '}' ? '<Right>' : '}'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
-		vim.keymap.set("i", "<BS>", function()
-			local line = vim.fn.getline('.')
-			local col = vim.fn.col('.')
-			local pair = string.sub(line, col - 1, col)
-			local pairs = { ['""']=true, ["''"]=true, ['()']=true, ['[]']=true, ['{}']=true }
-			if pairs[pair] then
-				return "<BS><Del>"
-			else
-				return "<BS>"
-			end
-		end, { buffer = 0, expr = true, silent = true })
-	end
-})
+local AutoPairs = {}
 
-vim.api.nvim_create_autocmd({"BufEnter"}, {
-	pattern = "*",
-	callback = function()
-		local file_type = vim.bo[0].filetype
-		if Helpers.in_list(file_type, { "c", "python", "lua", "vim", "rust", "go" }) then
-			vim.opt.colorcolumn = "80"
+function AutoPairs.setup()
+	local auto_pairs_augroup = vim.api.nvim_create_augroup("Pairs", { clear = true })
+	vim.api.nvim_create_autocmd({"FileType"}, {
+		group = auto_pairs_augroup,
+		pattern = { "c", "python", "lua", "vim", "rust", "go" },
+		callback = function()
+			vim.keymap.set("i", "(", "()<Left>", { buffer = 0, silent = true })
+			vim.keymap.set("i", "[", "[]<Left>", { buffer = 0, silent = true })
+			vim.keymap.set("i", "{", "{}<Left>", { buffer = 0, silent = true })
+			vim.keymap.set("i", "\"", "\"\"<Left>", { buffer = 0, silent = true })
+			vim.keymap.set("i", "'", "''<Left>", { buffer = 0, silent = true })
+			vim.keymap.set("i", ")", "getline('.')[col('.')-1] == ')' ? '<Right>' : ')'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
+			vim.keymap.set("i", "]", "getline('.')[col('.')-1] == ']' ? '<Right>' : ']'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
+			vim.keymap.set("i", "}", "getline('.')[col('.')-1] == '}' ? '<Right>' : '}'", { buffer = 0, expr = true, silent = true, replace_keycodes = false })
+			vim.keymap.set("i", "<BS>", function()
+				local line = vim.fn.getline('.')
+				local col = vim.fn.col('.')
+				local pair = string.sub(line, col - 1, col)
+				local pairs = { ['""']=true, ["''"]=true, ['()']=true, ['[]']=true, ['{}']=true }
+				if pairs[pair] then
+					return "<BS><Del>"
+				else
+					return "<BS>"
+				end
+			end, { buffer = 0, expr = true, silent = true })
 		end
-	end
-})
+	})
+	vim.api.nvim_create_autocmd({"BufEnter"}, {
+		pattern = "*",
+		group = auto_pairs_augroup,
+		callback = function()
+			local file_type = vim.bo[0].filetype
+			if Helpers.in_list(file_type, { "c", "python", "lua", "vim", "rust", "go" }) then
+				vim.opt.colorcolumn = "80"
+			end
+		end
+	})
+end
+AutoPairs.setup()
+-- @#
 
 
--- LSP bootstrap
-LSPBootstrapV = vim.api.nvim_create_augroup("LSPBootstrap", { clear = true })
-vim.fn.mkdir(BinDir, "p")
-vim.env.PATH = BinDir..":"..vim.env.PATH
-local node_name = "node-v26.13.1-linux-x64"
-local node_path = BinDir.."/"..node_name
-local node_url = "https://nodejs.org/dist/v26.13.1/"..node_name..".tar.xz"
-local luals_url = "https://github.com/LuaLS/lua-language-server"
-local cmd_dump_path = vim.fn.stdpath("config").."/.cmd_dumps"
-vim.fn.mkdir(cmd_dump_path, "p")
-
-
-local luals_install_cmd = table.concat({
-	"rm -rf '"..BinDir.."/tmp_lualsp' '"..BinDir.."/lua-language-server-dist' && ",
-	"git clone --depth=1 --recurse-submodules '"..luals_url.."' '"..BinDir.."/tmp_lualsp' && ",
-	"cd '"..BinDir.."/tmp_lualsp' && ",
-	"./make.sh && ",
-	"mv '"..BinDir.."/tmp_lualsp' '"..BinDir.."/lua-language-server-dist'",
-})
-
-local gopls_install_cmd = "GOBIN="..BinDir.." go install golang.org/x/tools/gopls@latest"
-
-local pyright_install_cmd = table.concat({
-				"curl -L -o '"..node_path..".tar.xz' "..node_url.." && ",
-				"tar -xf "..node_path..".tar.xz && ",
-				node_path.."/bin/npm install --prefix '"..BinDir .."' pyright && ",
-				"ln -sf '"..BinDir.."/node_modules/.bin/pyright-langserver' '"..BinDir.."/pyright-langserver' && ",
-				"rm -rf "..node_path..".tar.xz "..node_path
-			})
-
-local rust_analyzer_install_cmd = table.concat({
-			"rm '"..BinDir.."/rust-analyzer_dist' '"..BinDir.."/rust-analyzer_tmp.gz' && ",
-			"mkdir -p '"..BinDir.."/rust-analyzer_dist' && ",
-			"URL=$(curl -s https://api.github.com/repos/rust-lang/rust-analyzer/releases/latest ",
-			"| grep -o '\"browser_download_url\": *\"[^\"]*rust-analyzer-x86_64-unknown-linux-gnu\\.gz\"' ",
-			"| grep -o 'https://[^\"]*') && ",
-			"echo \"Resolved URL: $URL\" && ",
-			"curl -L -o '"..BinDir.."/rust-analyzer_tmp.gz' \"$URL\" && ",
-			"gunzip -c '"..BinDir.."/rust-analyzer_tmp.gz' > '"..BinDir.."/rust-analyzer_dist/rust-analyzer' && ",
-			"chmod +x '"..BinDir.."/rust-analyzer_dist/rust-analyzer' && ",
-			"rm -f '"..BinDir.."/rust-analyzer_tmp.gz'",
-		})
-
-local clangd_install_cmd = table.concat({
-			"rm -rf '"..BinDir.."/clangd_dist' '".. BinDir.."/clangd_tmp.zip' && ",
-			"URL=$(curl -s https://api.github.com/repos/clangd/clangd/releases/latest ",
-			"| grep -o '\"browser_download_url\": *\"[^\"]*clangd-linux-[0-9.]*\\.zip\"' ",
-			"| grep -o 'https://[^\"]*') && ",
-			"echo \"Resolved URL: $URL\" && ",
-			"curl -L -o '"..BinDir.."/clangd_tmp.zip' \"$URL\" && ",
-			"unzip -q '"..BinDir.."/clangd_tmp.zip' -d '"..BinDir.."' && ",
-			"rm -f '"..BinDir.."/clangd_tmp.zip' && ",
-			"mv '"..BinDir.."'/clangd_* '"..BinDir.."/clangd_dist'",
-		})
-
-SERVERS = {
-	python = {
-		name = "pyright",
-		cmd_name = "pyright-langserver",
-		check = function()
-			return vim.fn.executable("pyright-langserver") == 1
-		end,
-		install_cmd = pyright_install_cmd,
-		lsp_cmd = { "pyright-langserver", "--stdio" },
-		filetypes = { "python" },
-		root_markers = { "pyproject.toml", "setup.py", ".git" }
-	},
-	rust = {
-		name = "rust-analyzer",
-		cmd_name = "rust-analyzer",
-		check = function()
-			return vim.fn.executable(BinDir.."/rust-analyzer_dist/rust-analyzer") == 1
-		end,
-		install_cmd = rust_analyzer_install_cmd,
-		lsp_cmd = { BinDir.."/rust-analyzer_dist/rust-analyzer" },
-		filetypes = { "rust" },
-		root_markers = { "Cargo.toml", ".git" }
-	},
-	c = {
-		name = "clangd",
-		cmd_name = "clangd",
-		check = function()
-			return vim.fn.executable(BinDir.."/clangd_dist/bin/clangd") == 1
-		end,
-		install_cmd = clangd_install_cmd,
-		lsp_cmd = { BinDir.."/clangd_dist/bin/clangd" },
-		filetypes = { "c", "cpp" },
-		root_markers = { "compile_commands.json", ".git" }
-	},
-	go = {
-		name = "gopls",
-		cmd_name = "gopls",
-		check = function()
-			return vim.fn.executable(BinDir.."/gopls") == 1
-		end,
-		install_cmd = gopls_install_cmd,
-		lsp_cmd = { BinDir.."/gopls" },
-		filetypes = { "go" },
-		root_markers = { ".git" }
-	},
-	lua = {
-		name = "lua_ls",
-		cmd_name = "lua-language-server",
-		check = function()
-			return vim.fn.executable(BinDir.."/lua-language-server-dist/bin/lua-language-server") == 1
-		end,
-		install_cmd = luals_install_cmd,
-		lsp_cmd = { BinDir.."/lua-language-server-dist/bin/lua-language-server" },
-		filetypes = { "lua" },
-		root_markers = { ".luarc.json", ".git" },
-		settings = {
-			Lua = {
-				diagnostics = {
-					globals = { "vim" }
-				},
-			}
-		}
-	}
+-- LSP
+local Lsp = {
+	GITHUB_API = Helpers.GITHUB_API,
+	GITHUB_DL = Helpers.GITHUB_DL,
+	NODE_VERSION = "v22.14.0",
+	NODE_DIST = "https://nodejs.org/dist",
+	hooks = { fetch = nil, allow_loopback_http = false, dump_dir = nil },
 }
-function BootstrapAndStart(server, bufnr)
-	if server.check() then
-		vim.lsp.start({
-			name = server.name,
-			cmd = server.lsp_cmd,
-			filetypes = server.filetypes,
-			root_dir = vim.fs.root(bufnr, server.root_markers),
-			settings = server.settings
-		})
+
+local function dl_opts(extra)
+	extra = extra or {}
+	extra.allow_loopback_http = Lsp.hooks.allow_loopback_http or nil
+	return extra
+end
+local function dump_install_plan(server_name, lines)
+	local dump_dir = Lsp.hooks.dump_dir or Helpers.join_path(vim.fn.stdpath("config"), ".cmd_dumps")
+	if not Helpers.mkdir_p(dump_dir) then
 		return
 	end
-	if not server.install_cmd then
-		vim.notify("[Bootstrap] "..server.name.." not found and has no auto-install (install manually)", vim.log.levels.WARN)
-		return
+	local current_date = Helpers.replace_char(tostring(os.date("%Y-%m-%d_%H-%Lsp-%S")), " :", "_", "g")
+	local dump_path = Helpers.join_path(dump_dir, server_name .. "InstallPlan_" .. current_date .. ".txt")
+	local content = "Cross-platform install plan for server '" .. server_name .. "':\n\t"
+		.. table.concat(lines, "\n\t") .. "\n"
+	local fh = io.open(dump_path, "w")
+	if fh then
+		fh:write(content)
+		fh:close()
 	end
-	local current_date = Helpers.replace_char(os.date(), " :", "_", "g")
-	local install_cmd = Helpers.substitute(server.install_cmd, " && ", "\\\n\t", "g")
-	local content = "Install cmd for server '"..server.name.."'\n\t"..install_cmd.."\n"
-	local file_handle = io.open(cmd_dump_path.."/"..server.name.."InstallCmd"..current_date, "w")
-	if file_handle then
-		file_handle:write(content)
-		file_handle:close()
+end
+local function find_github_release_asset(repo, match_fn, cb)
+	Helpers.github_find_asset({
+		repos = { repo },
+		latest = true,
+		rank = match_fn,
+		fetch = Lsp.hooks.fetch,
+		not_found = "No matching release asset in " .. repo .. " for current OS/arch",
+	}, cb)
+end
+local function unsupported(what, p, hint)
+	return string.format("No prebuilt %s for %s/%s%s%s", what, tostring(p.os), tostring(p.arch or p.raw_arch),
+		p.libc == "musl" and " (musl)" or "", hint and ("; " .. hint) or "")
+end
+function Lsp.rust_analyzer_asset(p)
+	local triple
+	if p.is_win then
+		triple = ({ x86_64 = "x86_64-pc-windows-msvc", arm64 = "aarch64-pc-windows-msvc", x86 = "i686-pc-windows-msvc" })[p.arch or ""]
+	elseif p.is_mac then
+		triple = ({ x86_64 = "x86_64-apple-darwin", arm64 = "aarch64-apple-darwin" })[p.arch or ""]
+	elseif p.is_linux and p.libc == "musl" then
+		triple = ({ x86_64 = "x86_64-unknown-linux-musl" })[p.arch or ""]
+	elseif p.is_linux then
+		triple = ({
+			x86_64 = "x86_64-unknown-linux-gnu",
+			arm64 = "aarch64-unknown-linux-gnu",
+			arm = "arm-unknown-linux-gnueabihf",
+		})[p.arch or ""]
 	end
-	Helpers.with_job_progress("[Bootstrap] Installing "..server.name, function(done)
-		vim.fn.jobstart(server.install_cmd, {
-			cwd = BinDir,
-			on_exit = function(_, code)
-			  if code == 0 then
-				done("[Bootstrap] "..server.name.." installed")
-				vim.lsp.start({
-					name = server.name,
-					cmd = server.lsp_cmd,
-					filetypes = server.filetypes,
-					root_dir = vim.fs.root(bufnr, server.root_markers),
-				})
-			  else
-				done("[Bootstrap] failed to install "..server.name, vim.log.levels.ERROR)
-			  end
-			end,
-		})
+	if not triple then
+		return nil, unsupported("rust-analyzer", p, "install it with `rustup component add rust-analyzer` or your package manager")
+	end
+	return "rust-analyzer-" .. triple .. (p.is_win and ".zip" or ".gz"), nil, triple
+end
+function Lsp.clangd_ranker(p)
+	local os_slug = p.is_win and "windows" or p.is_mac and "mac" or p.is_linux and "linux" or nil
+	if not os_slug then
+		return nil, unsupported("clangd", p)
+	end
+	if p.is_linux and p.libc == "musl" then
+		return nil, unsupported("clangd", p, "the official builds are glibc-only; install clangd with your package manager")
+	end
+	if p.arch ~= "x86_64" and p.arch ~= "arm64" then
+		return nil, unsupported("clangd", p, "no 32-bit/exotic builds are published")
+	end
+	return function(name)
+		local lower = name:lower()
+		if not lower:match("^clangd%-" .. os_slug .. "%-.*%.zip$") then
+			return nil
+		end
+		local is_arm = lower:find("arm64", 1, true) or lower:find("aarch64", 1, true)
+		if p.arch == "arm64" then
+			if is_arm then
+				return 1
+			end
+			return (p.is_mac or p.is_win) and 2 or nil
+		end
+		return is_arm and nil or 1
+	end
+end
+function Lsp.lua_ls_suffix(p)
+	local os_slug = p.is_win and "win32" or p.is_mac and "darwin" or p.is_linux and "linux" or nil
+	if not os_slug then
+		return nil, unsupported("lua-language-server", p)
+	end
+	local arch_slug
+	if p.arch == "x86_64" then
+		arch_slug = "x64"
+	elseif p.arch == "arm64" then
+		arch_slug = (p.is_win) and "x64" or "arm64"
+	elseif p.arch == "x86" and p.is_win then
+		arch_slug = "ia32"
+	end
+	if not arch_slug then
+		return nil, unsupported("lua-language-server", p)
+	end
+	local musl = (p.is_linux and p.libc == "musl") and "-musl" or ""
+	return string.format("-%s-%s%s.%s", os_slug, arch_slug, musl, p.is_win and "zip" or "tar.gz")
+end
+function Lsp.node_target(p)
+	local slug, ext
+	if p.is_win then
+		slug = ({ x86_64 = "win-x64", arm64 = "win-arm64", x86 = "win-x86" })[p.arch or ""]
+		ext = ".zip"
+	elseif p.is_mac then
+		slug = ({ x86_64 = "darwin-x64", arm64 = "darwin-arm64" })[p.arch or ""]
+		ext = ".tar.gz"
+	elseif p.is_linux then
+		if p.libc == "musl" then
+			return nil, unsupported("Node.js", p, "official Node builds are glibc-only; install nodejs+npm with your package manager")
+		end
+		slug = ({ x86_64 = "linux-x64", arm64 = "linux-arm64", ppc64le = "linux-ppc64le" })[p.arch or ""]
+		ext = ".tar.xz"
+	end
+	if not slug then
+		return nil, unsupported("Node.js", p, "install nodejs+npm with your package manager")
+	end
+	local folder = string.format("node-%s-%s", Lsp.NODE_VERSION, slug)
+	return {
+		slug = slug,
+		ext = ext,
+		folder = folder,
+		url = string.format("%s/%s/%s%s", Lsp.NODE_DIST, Lsp.NODE_VERSION, folder, ext),
+	}
+end
+local function install_from_github_release(spec, bin_dir, p, done)
+	find_github_release_asset(spec.repo, spec.rank, function(asset, find_err)
+		if not asset then
+			done(false, find_err)
+			return
+		end
+		local stage_dir = Helpers.join_path(bin_dir, spec.stage_name)
+		local archive_path = Helpers.join_path(stage_dir, asset.name)
+		local extract_dir = Helpers.join_path(stage_dir, "out")
+		local dist_dir = Helpers.join_path(bin_dir, spec.dist_name)
+		local final_bin = Helpers.join_path(dist_dir, Helpers.unpack(spec.rel_bin))
+		local function fail(msg)
+			Helpers.rm_rf(stage_dir)
+			done(false, msg)
+		end
+		Helpers.rm_rf(stage_dir)
+		Helpers.mkdir_p(extract_dir)
+		Helpers.download_from_url(asset.browser_download_url, dl_opts({
+			outpath = archive_path,
+			timeout = 300000,
+			min_size = spec.min_size,
+		}), vim.schedule_wrap(function(dl_err)
+			if dl_err then
+				return fail("Download failed: " .. tostring(dl_err))
+			end
+			Helpers.extract_archive(archive_path, extract_dir, { timeout = spec.extract_timeout }, vim.schedule_wrap(function(ext_err)
+				if ext_err then
+					return fail("Extraction failed: " .. tostring(ext_err))
+				end
+				if spec.place == "file" then
+					local extracted = Helpers.find_in_tree(extract_dir, spec.bin_name)
+					for _, raw in ipairs(spec.raw_names or {}) do
+						if not extracted and Helpers.is_regular_file(Helpers.join_path(extract_dir, raw)) then
+							extracted = Helpers.join_path(extract_dir, raw)
+						end
+					end
+					if not extracted then
+						return fail("Binary not found inside " .. spec.label .. " archive")
+					end
+					Helpers.rm_rf(dist_dir)
+					Helpers.mkdir_p(dist_dir)
+					local ok_cp, cp_err = vim.uv.fs_copyfile(extracted, final_bin)
+					if not ok_cp then
+						return fail("Install failed: " .. tostring(cp_err))
+					end
+				else
+					local top_dir = Helpers.find_single_subdir(extract_dir)
+					local ok_mv, mv_err = Helpers.move_tree(top_dir, dist_dir)
+					if not ok_mv then
+						return fail("Failed to place " .. spec.label .. " files: " .. tostring(mv_err))
+					end
+				end
+				Helpers.rm_rf(stage_dir)
+				if not Helpers.is_regular_file(final_bin) then
+					return done(false, spec.label .. " binary missing after extract")
+				end
+				if not p.is_win then
+					pcall(vim.uv.fs_chmod, final_bin, 493) -- 0755
+				end
+				Helpers.verify_binary(final_bin, { "--version" }, nil, function(ok, detail)
+					if not ok then
+						Helpers.rm_rf(dist_dir)
+						done(false, spec.label .. " was installed but does not run on this system: " .. detail)
+						return
+					end
+					done(true, nil)
+				end)
+			end))
+		end))
 	end)
 end
-vim.api.nvim_create_autocmd("FileType", {
-	group = LSPBootstrapV,
-	pattern = { "python", "c", "cpp", "lua", "rust", "go" },
-	callback = function(args)
-		local ft = vim.bo[args.buf].filetype
-		local key = (ft == "cpp") and "c" or ft
-		local server = SERVERS[key]
+local function install_rust_analyzer(bin_dir, done)
+	local p = Helpers.get_platform()
+	local expected_name, err, triple = Lsp.rust_analyzer_asset(p)
+	if not expected_name then
+		done(false, err)
+		return
+	end
+	dump_install_plan("rust-analyzer", {
+		"Query GitHub API: rust-lang/rust-analyzer -> " .. expected_name,
+		"Download archive via Helpers.download_from_url",
+		"Extract via Helpers.extract_archive into " .. Helpers.join_path(bin_dir, "rust-analyzer_dist"),
+	})
+	local bin_name = "rust-analyzer" .. p.exe
+	install_from_github_release({
+		label = "rust-analyzer",
+		repo = "rust-lang/rust-analyzer",
+		rank = function(name) return (name == expected_name) and 1 or nil end,
+		stage_name = "_ra_stage",
+		dist_name = "rust-analyzer_dist",
+		min_size = 1024 * 100,
+		extract_timeout = 120000,
+		place = "file",
+		bin_name = bin_name,
+		rel_bin = { bin_name },
+		raw_names = { "rust-analyzer-" .. triple },
+	}, bin_dir, p, done)
+end
+local function install_clangd(bin_dir, done)
+	local p = Helpers.get_platform()
+	local rank, err = Lsp.clangd_ranker(p)
+	if not rank then
+		done(false, err)
+		return
+	end
+	dump_install_plan("clangd", {
+		"Query GitHub API: clangd/clangd (os=" .. p.os .. ", arch=" .. tostring(p.arch) .. ")",
+		"Download zip archive via Helpers.download_from_url",
+		"Extract via Helpers.extract_archive into " .. Helpers.join_path(bin_dir, "clangd_dist"),
+	})
+	install_from_github_release({
+		label = "clangd",
+		repo = "clangd/clangd",
+		rank = rank,
+		stage_name = "_clangd_stage",
+		dist_name = "clangd_dist",
+		min_size = 1024 * 1024,
+		extract_timeout = 180000,
+		place = "tree",
+		bin_name = "clangd" .. p.exe,
+		rel_bin = { "bin", "clangd" .. p.exe },
+	}, bin_dir, p, done)
+end
+local function install_lua_ls(bin_dir, done)
+	local p = Helpers.get_platform()
+	local suffix, err = Lsp.lua_ls_suffix(p)
+	if not suffix then
+		done(false, err)
+		return
+	end
+	dump_install_plan("lua_ls", {
+		"Query GitHub API: LuaLS/lua-language-server (*" .. suffix .. ")",
+		"Download prebuilt archive via Helpers.download_from_url",
+		"Extract via Helpers.extract_archive into " .. Helpers.join_path(bin_dir, "lua-language-server-dist"),
+	})
+	install_from_github_release({
+		label = "lua-language-server",
+		repo = "LuaLS/lua-language-server",
+		rank = function(name) return (name:lower():sub(-#suffix) == suffix) and 1 or nil end,
+		stage_name = "_luals_stage",
+		dist_name = "lua-language-server-dist",
+		min_size = 1024 * 500,
+		extract_timeout = 180000,
+		place = "tree",
+		bin_name = "lua-language-server" .. p.exe,
+		rel_bin = { "bin", "lua-language-server" .. p.exe },
+	}, bin_dir, p, done)
+end
+local function install_gopls(bin_dir, done)
+	local p = Helpers.get_platform()
+	local go_exe = vim.fn.exepath("go")
+	if go_exe == "" or vim.fn.executable(go_exe) == 0 then
+		done(false, "Go toolchain ('go') not found on PATH; install Go to auto-install gopls")
+		return
+	end
+	local final_bin = Helpers.join_path(bin_dir, "gopls" .. p.exe)
+	dump_install_plan("gopls", {
+		"Run: " .. go_exe .. " install golang.org/x/tools/gopls@latest (with GOBIN=" .. bin_dir .. ")",
+	})
+	local ok_sp, sp_err = pcall(vim.system, { go_exe, "install", "golang.org/x/tools/gopls@latest" }, {
+		env = { GOBIN = bin_dir },
+		text = true,
+		timeout = 300000,
+	}, vim.schedule_wrap(function(res)
+		if res.code ~= 0 or not Helpers.is_regular_file(final_bin) then
+			done(false, "go install failed (" .. tostring(res.code) .. "): " .. vim.trim(res.stderr or ""))
+			return
+		end
+		done(true, nil)
+	end))
+	if not ok_sp then
+		done(false, "Failed to spawn go: " .. tostring(sp_err))
+	end
+end
+local function node_dist_dir(bin_dir)
+	return Helpers.join_path(bin_dir, "node_dist")
+end
+local function bundled_node_bin_dir(bin_dir, p)
+	local d = node_dist_dir(bin_dir)
+	return p.is_win and d or Helpers.join_path(d, "bin")
+end
+local function bundled_node_exe(bin_dir, p)
+	local exe = Helpers.join_path(bundled_node_bin_dir(bin_dir, p), p.is_win and "node.exe" or "node")
+	return Helpers.is_regular_file(exe) and exe or nil
+end
+local function pyright_entry(bin_dir)
+	return Helpers.join_path(bin_dir, "node_modules", "pyright", "langserver.index.js")
+end
+local function pyright_shim(bin_dir, p)
+	return Helpers.join_path(bin_dir, "node_modules", ".bin", p.is_win and "pyright-langserver.cmd" or "pyright-langserver")
+end
+local function install_pyright(bin_dir, done)
+	local p = Helpers.get_platform()
+	local npm_exe = vim.fn.exepath(p.is_win and "npm.cmd" or "npm")
+	if npm_exe == "" then
+		npm_exe = vim.fn.exepath("npm")
+	end
+	local function run_npm_install(npm_bin, node_bin_dir)
+		local env = node_bin_dir and Helpers.env_prepend_path(node_bin_dir) or nil
+		local ok_sp, sp_err = pcall(
+			vim.system,
+			{ npm_bin, "install", "--no-save", "--no-audit", "--no-fund", "--prefix", bin_dir, "pyright" },
+			{ env = env, text = true, timeout = 300000 },
+			vim.schedule_wrap(function(res)
+				if res.code ~= 0 then
+					done(false, "npm install pyright failed: " .. vim.trim(res.stderr or ""))
+					return
+				end
+				if not (Helpers.is_regular_file(pyright_entry(bin_dir)) or Helpers.is_regular_file(pyright_shim(bin_dir, p))) then
+					done(false, "pyright-langserver not found after npm install")
+					return
+				end
+				done(true, nil)
+			end)
+		)
+		if not ok_sp then
+			done(false, "Failed to spawn npm: " .. tostring(sp_err))
+		end
+	end
+	if npm_exe ~= "" and vim.fn.executable(npm_exe) == 1 and vim.fn.executable("node") == 1 then
+		dump_install_plan("pyright", {
+			"Use system npm: " .. npm_exe .. " install --no-save --prefix " .. bin_dir .. " pyright",
+		})
+		run_npm_install(Helpers.norm_path(npm_exe), nil)
+		return
+	end
+	local target, terr = Lsp.node_target(p)
+	if not target then
+		done(false, terr)
+		return
+	end
+	local stage_dir = Helpers.join_path(bin_dir, "_node_stage")
+	local archive_path = Helpers.join_path(stage_dir, target.folder .. target.ext)
+	local extract_dir = Helpers.join_path(stage_dir, "out")
+	dump_install_plan("pyright", {
+		"Download Node.js runtime: " .. target.url,
+		"Extract via Helpers.extract_archive, keep in " .. node_dist_dir(bin_dir),
+		"Install pyright into " .. bin_dir .. " using bundled npm",
+	})
+	Helpers.rm_rf(stage_dir)
+	Helpers.mkdir_p(extract_dir)
+	Helpers.download_from_url(target.url, dl_opts({
+		outpath = archive_path,
+		timeout = 300000,
+		min_size = 1024 * 1024 * 5,
+	}), vim.schedule_wrap(function(dl_err)
+		if dl_err then
+			Helpers.rm_rf(stage_dir)
+			done(false, "Failed to download Node.js: " .. tostring(dl_err))
+			return
+		end
+		Helpers.extract_archive(archive_path, extract_dir, { timeout = 180000 }, vim.schedule_wrap(function(ext_err)
+			if ext_err then
+				Helpers.rm_rf(stage_dir)
+				done(false, "Failed to extract Node.js: " .. tostring(ext_err))
+				return
+			end
+			local top_dir = Helpers.find_single_subdir(extract_dir)
+			local ok_mv, mv_err = Helpers.move_tree(top_dir, node_dist_dir(bin_dir))
+			Helpers.rm_rf(stage_dir)
+			if not ok_mv then
+				done(false, "Failed to place Node.js: " .. tostring(mv_err))
+				return
+			end
+			local node_bin_dir = bundled_node_bin_dir(bin_dir, p)
+			local bundled_npm = Helpers.join_path(node_bin_dir, p.is_win and "npm.cmd" or "npm")
+			if not Helpers.is_regular_file(bundled_npm) or not bundled_node_exe(bin_dir, p) then
+				Helpers.rm_rf(node_dist_dir(bin_dir))
+				done(false, "node/npm not found inside extracted Node.js archive")
+				return
+			end
+			run_npm_install(bundled_npm, node_bin_dir)
+		end))
+	end))
+end
+function Lsp.build_servers_table()
+	local bin_dir = Helpers.get_bin_dir()
+	local p = Helpers.get_platform()
+	local ra_local = Helpers.join_path(bin_dir, "rust-analyzer_dist", "rust-analyzer" .. p.exe)
+	local clangd_local = Helpers.join_path(bin_dir, "clangd_dist", "bin", "clangd" .. p.exe)
+	local gopls_local = Helpers.join_path(bin_dir, "gopls" .. p.exe)
+	local luals_local = Helpers.join_path(bin_dir, "lua-language-server-dist", "bin", "lua-language-server" .. p.exe)
+	local function resolve_cmd(local_bin, sys_name, extra_args)
+		local exe = nil
+		if Helpers.is_executable_file(local_bin) then
+			exe = local_bin
+		else
+			local sys = vim.fn.exepath(sys_name)
+			if sys ~= "" and vim.fn.executable(sys) == 1 then
+				exe = Helpers.norm_path(sys)
+			end
+		end
+		if not exe then
+			return nil
+		end
+		local cmd = { exe }
+		if extra_args then
+			vim.list_extend(cmd, extra_args)
+		end
+		return cmd
+	end
+	return {
+		python = {
+			name = "pyright",
+			get_cmd = function()
+				local entry = pyright_entry(bin_dir)
+				if Helpers.is_regular_file(entry) then
+					local node = bundled_node_exe(bin_dir, p)
+					if not node then
+						local sys_node = vim.fn.exepath("node")
+						node = (sys_node ~= "" and vim.fn.executable(sys_node) == 1) and Helpers.norm_path(sys_node) or nil
+					end
+					if node then
+						return { node, entry, "--stdio" }
+					end
+				end
+				local shim = pyright_shim(bin_dir, p)
+				if Helpers.is_executable_file(shim) and (bundled_node_exe(bin_dir, p) or vim.fn.executable("node") == 1) then
+					return { shim, "--stdio" }
+				end
+				local sys = vim.fn.exepath("pyright-langserver")
+				if sys ~= "" and vim.fn.executable(sys) == 1 then
+					return { Helpers.norm_path(sys), "--stdio" }
+				end
+				return nil
+			end,
+			install = install_pyright,
+			filetypes = { "python" },
+			root_markers = { "pyproject.toml", "setup.py", "requirements.txt", ".git" },
+		},
+		rust = {
+			name = "rust-analyzer",
+			get_cmd = function()
+				return resolve_cmd(ra_local, "rust-analyzer")
+			end,
+			install = install_rust_analyzer,
+			filetypes = { "rust" },
+			root_markers = { "Cargo.toml", ".git" },
+		},
+		c = {
+			name = "clangd",
+			get_cmd = function()
+				return resolve_cmd(clangd_local, "clangd")
+			end,
+			install = install_clangd,
+			filetypes = { "c", "cpp" },
+			root_markers = { "compile_commands.json", "compile_flags.txt", ".git" },
+		},
+		go = {
+			name = "gopls",
+			get_cmd = function()
+				return resolve_cmd(gopls_local, "gopls")
+			end,
+			install = install_gopls,
+			filetypes = { "go" },
+			root_markers = { "go.mod", ".git" },
+		},
+		lua = {
+			name = "lua_ls",
+			get_cmd = function()
+				return resolve_cmd(luals_local, "lua-language-server")
+			end,
+			install = install_lua_ls,
+			filetypes = { "lua" },
+			root_markers = { ".luarc.json", ".luarc.jsonc", ".git" },
+			settings = {
+				Lua = {
+					diagnostics = {
+						globals = { "vim" },
+					},
+				},
+			},
+		},
+	}
+end
+local installing_servers = {}
+local failed_servers = {}
+local server_waiters = {}
+function Lsp.reset_failures()
+	failed_servers = {}
+end
+function Lsp._reset_state()
+	installing_servers, failed_servers, server_waiters = {}, {}, {}
+end
+function Lsp.start_for_buffer(server, cmd, bufnr)
+	if not vim.api.nvim_buf_is_valid(bufnr) then
+		return
+	end
+	local buf_name = vim.api.nvim_buf_get_name(bufnr)
+	local fallback_dir = (buf_name ~= "" and Helpers.is_dir(vim.fs.dirname(buf_name)))
+		and Helpers.norm_path(vim.fs.dirname(buf_name))
+		or Helpers.norm_path(vim.fn.getcwd())
+	local root_dir = vim.fs.root(bufnr, server.root_markers) or fallback_dir
+	vim.lsp.start({
+		name = server.name,
+		cmd = cmd,
+		root_dir = root_dir,
+		settings = server.settings,
+	}, { bufnr = bufnr })
+end
+function Lsp.bootstrap_and_start(server, bufnr)
+	local existing_cmd = server.get_cmd()
+	if existing_cmd then
+		Lsp.start_for_buffer(server, existing_cmd, bufnr)
+		return
+	end
+	if not server.install then
+		vim.notify("[Bootstrap] " .. server.name .. " not found and has no auto-install.", vim.log.levels.WARN)
+		return
+	end
+	if failed_servers[server.name] then
+		return
+	end
+	if installing_servers[server.name] then
+		server_waiters[server.name][#server_waiters[server.name] + 1] = bufnr
+		return
+	end
+	installing_servers[server.name] = true
+	server_waiters[server.name] = { bufnr }
+	local bin_dir = Helpers.get_bin_dir()
+	Helpers.with_job_progress("[Bootstrap] Installing " .. server.name, function(done)
+		server.install(bin_dir, function(ok, err)
+			installing_servers[server.name] = false
+			local waiters = server_waiters[server.name] or {}
+			server_waiters[server.name] = {}
+			if ok then
+				local cmd = server.get_cmd()
+				if cmd then
+					done("[Bootstrap] " .. server.name .. " installed", vim.log.levels.INFO)
+					for _, target_buf in ipairs(waiters) do
+						Lsp.start_for_buffer(server, cmd, target_buf)
+					end
+				else
+					failed_servers[server.name] = true
+					done("[Bootstrap] " .. server.name .. " installed but its launcher could not be resolved", vim.log.levels.ERROR)
+				end
+			else
+				failed_servers[server.name] = true
+				done("[Bootstrap] Failed to install " .. server.name .. ": " .. tostring(err), vim.log.levels.ERROR)
+			end
+		end)
+	end)
+end
+function Lsp.setup()
+	local bin_dir = Helpers.get_bin_dir()
+	Helpers.ensure_on_path(bin_dir)
+	local servers = Lsp.build_servers_table()
+	local lsp_augroup = vim.api.nvim_create_augroup("LSPBootstrap", { clear = true })
+	vim.api.nvim_create_autocmd("FileType", {
+		group = lsp_augroup,
+		pattern = { "python", "c", "cpp", "lua", "rust", "go" },
+		callback = function(args)
+			local ft = vim.bo[args.buf].filetype
+			local key = (ft == "cpp") and "c" or ft
+			local server = servers[key]
+			if server then
+				Lsp.bootstrap_and_start(server, args.buf)
+			end
+		end,
+	})
+	vim.api.nvim_create_user_command("LspBootstrapRetry", function()
+		Lsp.reset_failures()
+		local ft = vim.bo.filetype
+		local server = servers[(ft == "cpp") and "c" or ft]
 		if server then
-			BootstrapAndStart(server, args.buf)
+			Lsp.bootstrap_and_start(server, vim.api.nvim_get_current_buf())
 		end
-	end,
-})
-
-
--- Completions
-vim.api.nvim_create_autocmd("LspAttach", {
-	group = LSPBootstrapV,
-	pattern = "*",
-	callback = function(args)
-		local client = vim.lsp.get_client_by_id(args.data.client_id)
-		if client and client:supports_method("textDocument/completion") then
+	end, { desc = "Retry a failed LSP server bootstrap for the current buffer" })
+	if vim.fn.has("nvim-0.11") ~= 1 or not vim.lsp.completion then
+		return
+	end
+	vim.api.nvim_create_autocmd("LspAttach", {
+		group = lsp_augroup,
+		pattern = "*",
+		callback = function(args)
+			local client = vim.lsp.get_client_by_id(args.data.client_id)
+			if not (client and client:supports_method("textDocument/completion")) then
+				return
+			end
 			vim.lsp.completion.enable(true, client.id, args.buf, { autotrigger = false })
-		end
-	end,
-})
+		end,
+	})
+end
+Lsp.setup()
 vim.keymap.set("i", "<C-n>", function()
 	if vim.fn.pumvisible() == 1 then
 		return "<C-n>"
-	else
-		vim.lsp.completion.get()
 	end
-end, { expr = true })
+	vim.lsp.completion.get()
+	return ""
+end)
 vim.keymap.set("i", "<Tab>", function()
-	if vim.fn.pumvisible() == 1 then
-		return "<C-n>"
-	end
-	return "<Tab>"
-end, { expr = true })
+	return vim.fn.pumvisible() == 1 and "<C-n>" or "<Tab>"
+end)
 vim.keymap.set("i", "<S-Tab>", function()
-	if vim.fn.pumvisible() == 1 then
-		return "<C-p>"
-	end
-	return "<S-Tab>"
-end, { expr = true })
+	return vim.fn.pumvisible() == 1 and "<C-p>" or "<S-Tab>"
+end)
 vim.keymap.set("i", "<CR>", function()
-	if vim.fn.pumvisible() == 1 then
-		return "<C-y>"
-	end
-	return "<CR>"
-end, { expr = true })
+	return vim.fn.pumvisible() == 1 and "<C-y>" or "<CR>"
+end)
+-- @#
 
 
 -- Status line theming
-vim.g.c_syntax_for_h = 1
-function StatusLineSetup()
-	local colors = { bg = "#0F111A", bg_alt = "#171B26", bg_dark = "#0A0C14",
-		fg = "#C0CAF5", fg_dark = "#A9B1D6", grey = "#3B4261", red = "#F7768E",
-		green = "#9ECE6A", yellow = "#E0AF68", blue = "#7AA2F7", magenta = "#BB9AF7",
-		cyan = "#7DCFFF", orange = "#FFB86C", pink = "#F5C2E7", selection = "#2A3A5A",
-	}
-	local hl = vim.api.nvim_set_hl
-	hl(0, "MyStlNormal", { bg = colors.cyan, fg = colors.bg, bold = true })
-	hl(0, "MyStlInsert", { bg = colors.yellow, fg = colors.bg, italic = true, bold = true })
-	hl(0, "MyStlVisual", { bg = colors.pink, fg = colors.bg, italic = true })
-	hl(0, "MyStlCommand", { bg = colors.red, fg = colors.bg, bold = true })
-	hl(0, "MyStlReplace", { bg = colors.magenta, fg = colors.bg, bold = true })
-	hl(0, "MyStlICompletion", { bg = colors.green, fg = colors.bg, bold = true })
-	hl(0, "MyStlTerminal", { bg = colors.fg_dark, fg = colors.bg, bold = true, italic = true })
-	hl(0, "MyStlFileType", { bg = colors.pink, fg = colors.bg, bold = true, italic = true })
-	hl(0, "MyStlFileLines", { bg = colors.bg_alt, fg = colors.red, bold = true, italic = true })
-	hl(0, "MyNetrwSort", { bg = colors.pink, fg = colors.bg, bold = true })
-	vim.o.laststatus = 2
-end
-function StatusLineRender(flag)
+local StatusLine = {}
+
+function StatusLine.status_line_render(flag)
 	local sort_modes = {
 		name = "\u{f15d} ",
 		time = "\u{f017} ",
@@ -3943,26 +6591,26 @@ function StatusLineRender(flag)
 	local mode_hl = {
 	  n = "MyStlNormal", i = "MyStlInsert", v = "MyStlVisual", V = "MyStlVisual", ic = "MyStlICompletion",
 	  ["\22"] = "MyStlVisual", c = "MyStlCommand", R = "MyStlReplace", t = "MyStlTerminal", nt = "MyStlTerminal" }
-	local file_types = { lua        = "", vim        = "", python     = "",
-		py         = "", c          = "", h          = "", cpp        = "",
-		hpp        = "", cc         = "", cxx        = "", java       = "",
-		javascript = "", js         = "", typescript = "", ts         = "",
-		jsx        = "", tsx        = "", html       = "", css        = "",
-		scss       = "", json       = "", yaml       = "", yml        = "",
-		toml       = "", xml        = "󰗀", sh         = "", bash       = "",
-		zsh        = "", fish       = "󰈺", make       = "", makefile   = "",
-		cmake      = "", go         = "", rust       = "", rs         = "",
-		php        = "", ruby       = "", perl       = "", swift      = "",
-		kotlin     = "", dart       = "", r          = "󰟔", julia      = "",
-		sql        = "", dockerfile = "󰡨", docker     = "󰡨", gitconfig  = "󰊢",
-		gitignore  = "󰊢", gitattributes = "󰊢", markdown   = "", md         = "",
-		tex        = "󰙩", txt        = "󰈙", conf       = "", config     = "",
-		ini        = "", log        = "󰌱", csv        = "󰈛", tsv        = "󰈛",
-		pdf        = "", zip        = "󰗄", tar        = "󰗄", gz         = "󰗄",
-		xz         = "󰗄", mp3        = "󰎆", wav        = "󰎆", flac       = "󰎆",
-		mp4        = "󰈫", mkv        = "󰈫", avi        = "󰈫", png        = "󰸭",
-		jpg        = "󰸭", jpeg       = "󰸭", gif        = "󰵸", svg        = "󰜡",
-		lock       = "󰌾", default    = "󰈚" }
+	local file_types = { lua = "", vim = "", python = "",
+		py = "", c = "", h = "", cpp = "",
+		hpp = "", cc = "", cxx = "", java = "",
+		javascript = "", js = "", typescript = "", ts = "",
+		jsx = "", tsx = "", html = "", css = "",
+		scss = "", json = "", yaml = "", yml = "",
+		toml = "", xml = "󰗀", sh = "", bash = "",
+		zsh = "", fish = "󰈺", make = "", makefile = "",
+		cmake = "", go = "", rust = "", rs = "",
+		php = "", ruby = "", perl = "", swift = "",
+		kotlin = "", dart = "", r = "󰟔", julia = "",
+		sql = "", dockerfile = "󰡨", docker = "󰡨", gitconfig  = "󰊢",
+		gitignore = "󰊢", gitattributes = "󰊢", markdown = "", md = "",
+		tex = "󰙩", txt = "󰈙", conf = "", config = "",
+		ini = "", log = "󰌱", csv = "󰈛", tsv = "󰈛",
+		pdf = "", zip = "󰗄", tar = "󰗄", gz = "󰗄",
+		xz = "󰗄", mp3 = "󰎆", wav = "󰎆", flac = "󰎆",
+		mp4 = "󰈫", mkv = "󰈫", avi = "󰈫", png = "󰸭",
+		jpg = "󰸭", jpeg = "󰸭", gif = "󰵸", svg = "󰜡",
+		lock = "󰌾", default = "󰈚" }
 	local mode_icons = { n  = "", i  = "", v  = "󰈈", V  = "󰈈", ["\22"] = "󰈈",
 	  c  = "", r  = "󰑕", R  = "󰑕", nt = "", t  = "", ic = "" }
 	local m = vim.api.nvim_get_mode().mode
@@ -3983,22 +6631,48 @@ function StatusLineRender(flag)
 		file_lines
 	})
 end
-StatusLineGI = vim.api.nvim_create_augroup("StatusLine", { clear = true })
-vim.api.nvim_create_autocmd({"BufEnter"}, {
-	group = StatusLineGI,
-	pattern = "*",
-	callback = function()
-		local file_type = vim.bo[0].filetype
-		if file_type == "netrw" then
-			vim.o.statusline = "%!v:lua.StatusLineRender(2)"
-		else
-			vim.o.statusline = "%!v:lua.StatusLineRender(1)"
-		end
+function StatusLine.setup()
+	local function setup_colors()
+		local colors = { bg = "#0F111A", bg_alt = "#171B26", bg_dark = "#0A0C14",
+			fg = "#C0CAF5", fg_dark = "#A9B1D6", grey = "#3B4261", red = "#F7768E",
+			green = "#9ECE6A", yellow = "#E0AF68", blue = "#7AA2F7", magenta = "#BB9AF7",
+			cyan = "#7DCFFF", orange = "#FFB86C", pink = "#F5C2E7", selection = "#2A3A5A",
+		}
+		local hl = vim.api.nvim_set_hl
+		hl(0, "MyStlNormal", { bg = colors.cyan, fg = colors.bg, bold = true })
+		hl(0, "MyStlInsert", { bg = colors.yellow, fg = colors.bg, italic = true, bold = true })
+		hl(0, "MyStlVisual", { bg = colors.pink, fg = colors.bg, italic = true })
+		hl(0, "MyStlCommand", { bg = colors.red, fg = colors.bg, bold = true })
+		hl(0, "MyStlReplace", { bg = colors.magenta, fg = colors.bg, bold = true })
+		hl(0, "MyStlICompletion", { bg = colors.green, fg = colors.bg, bold = true })
+		hl(0, "MyStlTerminal", { bg = colors.fg_dark, fg = colors.bg, bold = true, italic = true })
+		hl(0, "MyStlFileType", { bg = colors.pink, fg = colors.bg, bold = true, italic = true })
+		hl(0, "MyStlFileLines", { bg = colors.bg_alt, fg = colors.red, bold = true, italic = true })
+		hl(0, "MyNetrwSort", { bg = colors.pink, fg = colors.bg, bold = true })
+		vim.o.laststatus = 2
+		vim.g.c_syntax_for_h = 1
 	end
-})
+	local status_line_augroup = vim.api.nvim_create_augroup("StatusLine", { clear = true })
+	vim.api.nvim_create_autocmd({"BufEnter"}, {
+		group = status_line_augroup,
+		pattern = "*",
+		callback = function()
+			local file_type = vim.bo[0].filetype
+			_G.StatusLineRender = StatusLine.status_line_render
+			if file_type == "netrw" then
+				vim.o.statusline = "%!v:lua.StatusLineRender(2)"
+			else
+				vim.o.statusline = "%!v:lua.StatusLineRender(1)"
+			end
+			setup_colors()
+		end
+	})
+end
+StatusLine.setup()
+-- @#
 
 
--- File_preview
+-- File preview
 local preview_on = false
 local preview_win = nil
 function CreatePreviewWindow(buf)
@@ -4026,7 +6700,7 @@ function CreatePreviewWindow(buf)
 		focusable = false,
 	}
 	local win = vim.api.nvim_open_win(buf, false, opts)
-	vim.wo[win].winblend = Config.winblend
+	vim.wo[win].winblend = 0
 	vim.wo[win].winhighlight = "Normal:Normal,FloatBorder:FloatBorder"
 	return win
 end
@@ -4039,7 +6713,7 @@ local function preview()
 	local cbuf = vim.api.nvim_get_current_buf()
 	local filetype = vim.bo[cbuf].filetype
 	if vim.api.nvim_win_is_valid(cwin) then
-		local filename = Netrw.get_fullpath_under_cursor()
+		local filename = FileTree.get_fullpath_under_cursor()
 		if filename ~= nil and string.sub(filename, -1) ~= '/' and vim.fn.filereadable(filename) and filetype == "netrw" then
 			local buf = vim.api.nvim_create_buf(false, true)
 			local file_type = vim.filetype.match({ filename = filename })
@@ -4069,112 +6743,10 @@ vim.keymap.set("n", "<Leader>pr", function()
 		preview_win = nil
 	end
 end, { silent = true })
-
-
-
--- Cursor animations
-OldCurPos = nil
-NewCurPos = nil
-FloatWin = nil
-FloatBuf = nil
-Timer = nil
-local function ScreenPos(win, pos)
-	local ok, sp = pcall(vim.fn.screenpos, win, pos[1], pos[2] + 1)
-	if not ok or sp.row == 0 then
-		return nil
-	end
-	return { row = sp.row, col = sp.col }
-end
-local function CharUnder(pos)
-	local line = vim.fn.getline(pos[1])
-	local col = pos[2] + 1
-	local ch = vim.fn.strcharpart(line, vim.fn.charidx(line, col - 1), 1)
-	if ch == "" then
-		ch = " "
-	end
-	return ch
-end
-local function EnsureFloat()
-	if FloatBuf == nil or not vim.api.nvim_buf_is_valid(FloatBuf) then
-		FloatBuf = vim.api.nvim_create_buf(false, true)
-	end
-	if FloatWin == nil or not vim.api.nvim_win_is_valid(FloatWin) then
-		FloatWin = vim.api.nvim_open_win(FloatBuf, false, {
-			relative = "editor",
-			row = 0,
-			col = 0,
-			width = 1,
-			height = 1,
-			style = "minimal",
-			focusable = false,
-			zindex = 200,
-		})
-		vim.api.nvim_set_hl(0, "AnimCursor", { reverse = true })
-		vim.wo[FloatWin].winhighlight = "Normal:AnimCursor"
-	end
-end
-function CursorAnimate()
-	local win = vim.api.nvim_get_current_win()
-	local cur = vim.api.nvim_win_get_cursor(0)
-	if OldCurPos == nil then
-		OldCurPos = cur
-		return
-	end
-	NewCurPos = cur
-	local from = ScreenPos(win, OldCurPos)
-	local to = ScreenPos(win, NewCurPos)
-	if from and to and (from.row ~= to.row or from.col ~= to.col) then
-		EnsureFloat()
-		vim.api.nvim_buf_set_lines(FloatBuf, 0, -1, false, { CharUnder(NewCurPos) })
-		if Timer then
-			Timer:stop()
-			Timer:close()
-			Timer = nil
-		end
-		local steps = 6
-		local i = 0
-		Timer = vim.uv.new_timer()
-		Timer:start(0, 16, vim.schedule_wrap(function()
-			i = i + 1
-			local t = i / steps
-			local row = math.floor(from.row + (to.row - from.row) * t + 0.5)
-			local col = math.floor(from.col + (to.col - from.col) * t + 0.5)
-			if FloatWin and vim.api.nvim_win_is_valid(FloatWin) then
-			vim.api.nvim_win_set_config(FloatWin, {
-					relative = "editor",
-					row = row - 1,
-					col = col - 1,
-				})
-			end
-			if i >= steps then
-				if Timer == nil then return end
-				Timer:stop()
-				Timer:close()
-				Timer = nil
-			end
-		end))
-	end
-	OldCurPos = NewCurPos
-end
-CurAnimGI = vim.api.nvim_create_augroup("CurAnim", { clear = true })
-vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
-	group = CurAnimGI,
-	pattern = "*",
-	callback = function()
-		-- CursorAnimate()
-	end
-})
-
-
--- Search highlight
-vim.opt.hlsearch = false
-function Toggle_hlsearch()
-	vim.opt.hlsearch = not vim.opt.hlsearch:get()  ---@diagnostic disable-line: undefined-field
-end
+-- @#
 
 
 -- Markdown LOAD_IMAGE → Kitty unicode placeholders
-vim.fn.mkdir(BinDir, "p")
 vim.env.PATH = BinDir..":"..vim.env.PATH
 local function ensure_imagemagick()
 	if vim.fn.executable("magick") == 1 or vim.fn.executable(BinDir.."/magick") == 1 then
@@ -4437,6 +7009,15 @@ if is_kitty then
 		callback = function() if tty_file then pcall(function() tty_file:close() end) end end,
 	})
 end
+-- @#
+
+
+-- Search highlight
+vim.opt.hlsearch = false
+function Toggle_hlsearch()
+	vim.opt.hlsearch = not vim.opt.hlsearch:get()  ---@diagnostic disable-line: undefined-field
+end
+-- @#
 
 
 -- Keymaps
@@ -4451,53 +7032,17 @@ vim.keymap.set("n", "<Leader>bf", ":let g:netrw_banner = 1<CR>:Ex<CR>", { silent
 vim.keymap.set("n", "<Leader>sc", ":so ~/.config/nvim/init.lua <CR>", { silent = true })
 vim.keymap.set("n", "<Leader>o", ":only<CR>", { silent = true })
 
-
-vim.keymap.set("n", "<Leader>man", function()
-	local cword = vim.fn.expand('<cword>')
-	if cword == "" then return end
-	vim.fn.jobstart("man -w "..cword, {
-		on_exit = function(_, exit_code)
-			if exit_code == 0 then
-				vim.schedule(function()
-					ToggleTerminal("man "..cword)
-				end)
-			else
-				vim.schedule(function()
-					vim.api.nvim_echo({{ "No manual entry for "..cword, "ErrorMsg" }}, true, {})
-				end)
-			end
-		end
-	})
-end, { noremap = true, silent = true })
-vim.keymap.set("n", "<Leader>help", function()
-	local cword = vim.fn.expand('<cword>')
-	if cword == "" then return end
-	local check_cmd = string.format("python3 -c \"import pydoc; pydoc.render_doc('%s')\"", cword)
-	vim.fn.jobstart(check_cmd, {
-		on_exit = function(_, exit_code)
-			if exit_code == 0 then
-				vim.schedule(function()
-					ToggleTerminal("python3 -c \"help("..cword..")\"")
-				end)
-			else
-				vim.schedule(function()
-					vim.api.nvim_echo({{ "No Python help found for ".. cword, "ErrorMsg" }}, true, {})
-				end)
-			end
-		end
-	})
-end, { noremap = true, silent = true })
 vim.keymap.set("n", "<Leader>q", "<C-\\><C-n>:q!<CR>", { silent = true })
 vim.keymap.set({ "n", "v" }, "<Leader>y", '"+y', { silent = true })
 vim.keymap.set("n", "<CR>", "za", { silent = true })
 vim.keymap.set({ "n", "v" }, "<Leader>qa", ":qa!<CR>", { silent = true })
 vim.keymap.set("t", "<Leader>qa", "<C-\\><C-n>:qa!<CR>", { silent = true })
 
-
 vim.keymap.set("n", "<Leader>s", ":%s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", { silent = true })
 vim.keymap.set("x", "<leader>s", [["vy:%s/\V<C-r>=escape(@v, '/\')<CR>//g<Left><Left>]], { silent = true })
 vim.keymap.set("n", "<Leader>S", ":s/\\<<C-r><C-w>\\>//gI<Left><Left><Left>", { silent = true })
 vim.keymap.set("x", "<leader>S", [["vy:s/\V<C-r>=escape(@v, '/\')<CR>//<Left><Left>]], { silent = true })
+
 
 local function visual_wrap(left, right)
 	return function()
@@ -4510,30 +7055,25 @@ local function visual_wrap(left, right)
 		return map[m]
 	end
 end
-
 vim.keymap.set("n", '<Leader>"', ':s/\\<<C-r><C-w>\\>/"<C-r><C-w>"/ <CR>')
 vim.keymap.set("x", '<leader>"', visual_wrap('"', '"'), { expr = true, silent = true })
-
 vim.keymap.set("n", "<Leader>'", ":s/\\<<C-r><C-w>\\>/'<C-r><C-w>'/ <CR>")
 vim.keymap.set("x", "<leader>'", visual_wrap("'", "'"), { expr = true, silent = true })
-
 vim.keymap.set("n", "<Leader>{", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>")
 vim.keymap.set("x", "<leader>{", visual_wrap("{", "}"), { expr = true, silent = true })
 vim.keymap.set("n", "<Leader>}", ":s/\\<<C-r><C-w>\\>/{<C-r><C-w>}/ <CR>")
 vim.keymap.set("x", "<leader>}", visual_wrap("{", "}"), { expr = true, silent = true })
-
 vim.keymap.set("n", "<Leader>(", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>")
 vim.keymap.set("x", "<leader>(", visual_wrap("(", ")"), { expr = true, silent = true })
 vim.keymap.set("n", "<Leader>)", ":s/\\<<C-r><C-w>\\>/(<C-r><C-w>)/ <CR>")
 vim.keymap.set("x", "<leader>)", visual_wrap("(", ")"), { expr = true, silent = true })
-
 vim.keymap.set("n", "<Leader>[", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>")
 vim.keymap.set("x", "<leader>[", visual_wrap("[", "]"), { expr = true, silent = true })
 vim.keymap.set("n", "<Leader>]", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>")
 vim.keymap.set("x", "<leader>]", visual_wrap("[", "]"), { expr = true, silent = true })
+-- @#
 
 
 
 -- Always keep at the bottom
-MidnightNexus()
-StatusLineSetup()
+MidnightNexus.color_scheme()
