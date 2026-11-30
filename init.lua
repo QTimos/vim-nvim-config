@@ -1,12 +1,10 @@
--- Helpers
+-- helpers.lua
 local Helpers = {
 	GITHUB_API = "https://api.github.com/",
 	GITHUB_DL = "https://github.com/",
+	unpack = table.unpack or unpack,  ---@diagnostic disable-line: deprecated
+	jit_comp = jit,  ---@diagnostic disable-line: undefined-global
 }
-
-local hl = vim.hl or vim.highlight
-local unpack = table.unpack or unpack  ---@diagnostic disable-line: deprecated
-local jit_comp = jit  ---@diagnostic disable-line: undefined-global
 
 local UTF8_PATS = {
 	"[%z\1-\127]",
@@ -43,9 +41,9 @@ function Helpers.get_os()
 		raw_release = uname.release or ""
 		raw_version = uname.version or ""
 	end
-	if jit_comp then
-		if raw_os == "" then raw_os = jit_comp.os or "" end
-		if raw_arch == "" then raw_arch = jit_comp.arch or "" end
+	if Helpers.jit_comp then
+		if raw_os == "" then raw_os = Helpers.jit_comp.os or "" end
+		if raw_arch == "" then raw_arch = Helpers.jit_comp.arch or "" end
 	end
 	if raw_os == "" then
 		local sep = package and package.config and package.config:sub(1, 1)
@@ -277,6 +275,11 @@ end
 function Helpers.in_list(value, list)
 	return Helpers.index_of(list, value) ~= nil
 end
+function Helpers.get_hl(group, attr, fallback)
+	local _hl = vim.api.nvim_get_hl(0, { name = group, link = false })
+	local color = _hl[attr]
+	return color and string.format("#%06x", color) or fallback
+end
 function Helpers.with_job_progress(title, start_fn)
 	local width = 20
 	local bar_len = math.min(5, width)
@@ -359,7 +362,7 @@ function Helpers.join_path(...)
 		end
 	end
 	if #args == 0 then return "" end
-	return Helpers.norm_path(vim.fs.joinpath(unpack(args)))
+	return Helpers.norm_path(vim.fs.joinpath(Helpers.unpack(args)))
 end
 function Helpers.resolve_path(path)
 	local norm = Helpers.norm_path(path)
@@ -1722,46 +1725,45 @@ function Helpers.manual_install_guide(tool, plat)
 	end
 	return "Install `" .. tostring(tool) .. "` using your system package manager for " .. tostring(p.os) .. "/" .. tostring(p.arch or p.raw_arch) .. "."
 end
-_G.Helpers = Helpers
--- @#
-
-
--- Getting the os and architecture
-local os_name, arch_name, os_info = Helpers.get_os()
-local is_win   = (os_name == "Windows")
-local is_mac   = (os_name == "Mac")
-local is_linux = (os_name == "Linux")
-local is_bsd   = (os_name == "BSD")
-local SYS = {
-	os = os_name,
-	arch = arch_name,
-	host_arch = os_info.host_arch,
-	ptr_bits = os_info.ptr_bits,
-	endian = os_info.endian,
-	is_win = is_win,
-	is_mac = is_mac,
-	is_linux = is_linux,
-	is_bsd = is_bsd,
-	is_wsl = os_info.is_wsl,
-	is_unix = (is_linux or is_mac or is_bsd),
-	exe_ext = is_win and ".exe" or "",
-	lib_ext = is_win and ".dll" or (is_mac and ".dylib" or ".so"),
-	path_sep = is_win and ";" or ":",
-	dir_sep = is_win and "\\" or "/",
-}
-_G.SYS = SYS
--- @#
-
-
--- Bin directory for all external tools
+local function sys_setup()
+	local os_name, arch_name, os_info = Helpers.get_os()
+	local is_win = (os_name == "Windows")
+	local is_mac = (os_name == "Mac")
+	local is_linux = (os_name == "Linux")
+	local is_bsd = (os_name == "BSD")
+	local SYS = {
+		os = os_name,
+		arch = arch_name,
+		host_arch = os_info.host_arch,
+		ptr_bits = os_info.ptr_bits,
+		endian = os_info.endian,
+		is_win = is_win,
+		is_mac = is_mac,
+		is_linux = is_linux,
+		is_bsd = is_bsd,
+		is_wsl = os_info.is_wsl,
+		is_unix = (is_linux or is_mac or is_bsd),
+		exe_ext = is_win and ".exe" or "",
+		lib_ext = is_win and ".dll" or (is_mac and ".dylib" or ".so"),
+		path_sep = is_win and ";" or ":",
+		dir_sep = is_win and "\\" or "/",
+	}
+	return SYS
+end
+Helpers.SYS = sys_setup()
 local BinDir = Helpers.norm_path(vim.fn.stdpath("config") .. "/bin")
 Helpers.mkdir_p(BinDir)
-_G.BinDir = BinDir
+Helpers.BinDir = BinDir
 -- @#
+-- //
+_G.Helpers = Helpers
+-- //
 
 
--- Vim Globals and Options
-local Options = {}
+-- options.lua
+local Options = {
+	hl = vim.hl or vim.highlight
+}
 function Options.setup()
 	vim.g.mapleader = " "
 	vim.g.localleader = " "
@@ -1799,14 +1801,16 @@ function Options.setup()
 	vim.opt.listchars = { tab = "»-", trail = "·", extends = "›", precedes = "‹" }
 
 	-- Colorscheme settings
-	hl.priorities.semantic_tokens = 0
+	Options.hl.priorities.semantic_tokens = 0
 end
-Options.setup()
 -- @#
+-- //
+Options.setup()
+-- //
 
 
--- Colorscheme- Midnight Nexus
-local MidnightNexus= {
+-- midnight_nexus.lua
+local MidnightNexus = {
 	highlight = vim.api.nvim_set_hl,
 	colors = {
 		bg = "#0F111A",
@@ -1835,16 +1839,16 @@ function MidnightNexus.color_scheme()
 	vim.g.colors_name = "midnightnexus"
 
 	-- Terminal
-	vim.g.terminal_color_0  = MidnightNexus.colors.bg
-	vim.g.terminal_color_1  = MidnightNexus.colors.red
-	vim.g.terminal_color_2  = MidnightNexus.colors.green
-	vim.g.terminal_color_3  = MidnightNexus.colors.yellow
-	vim.g.terminal_color_4  = MidnightNexus.colors.blue
-	vim.g.terminal_color_5  = MidnightNexus.colors.magenta
-	vim.g.terminal_color_6  = MidnightNexus.colors.cyan
-	vim.g.terminal_color_7  = MidnightNexus.colors.fg
-	vim.g.terminal_color_8  = MidnightNexus.colors.grey
-	vim.g.terminal_color_9  = MidnightNexus.colors.red
+	vim.g.terminal_color_0 = MidnightNexus.colors.bg
+	vim.g.terminal_color_1 = MidnightNexus.colors.red
+	vim.g.terminal_color_2 = MidnightNexus.colors.green
+	vim.g.terminal_color_3 = MidnightNexus.colors.yellow
+	vim.g.terminal_color_4 = MidnightNexus.colors.blue
+	vim.g.terminal_color_5 = MidnightNexus.colors.magenta
+	vim.g.terminal_color_6 = MidnightNexus.colors.cyan
+	vim.g.terminal_color_7 = MidnightNexus.colors.fg
+	vim.g.terminal_color_8 = MidnightNexus.colors.grey
+	vim.g.terminal_color_9 = MidnightNexus.colors.red
 	vim.g.terminal_color_10 = MidnightNexus.colors.green
 	vim.g.terminal_color_11 = MidnightNexus.colors.yellow
 	vim.g.terminal_color_12 = MidnightNexus.colors.blue
@@ -1925,7 +1929,7 @@ function MidnightNexus.color_scheme()
 	MidnightNexus.highlight(0, "ErrorMsg", { fg = MidnightNexus.colors.red, bold = true, })
 	MidnightNexus.highlight(0, "WarningMsg", { fg = MidnightNexus.colors.yellow, })
 	MidnightNexus.highlight(0, "MoreMsg", { fg = MidnightNexus.colors.green, })
-	MidnightNexus.highlight(0, "Question", { fg = MidnightNexus.colors.blue, })
+	MidnightNexus.highlight(0, "Question", { fg = MidnightNexus.colors.magenta, })
 	MidnightNexus.highlight(0, "ModeMsg", { fg = MidnightNexus.colors.magenta, })
 	MidnightNexus.highlight(0, "Todo", { fg = MidnightNexus.colors.yellow, bold = true, })
 
@@ -2053,36 +2057,36 @@ function MidnightNexus.color_scheme()
 	MidnightNexus.highlight(0, "markdownBlockquote", { fg = MidnightNexus.colors.grey, italic = true })
 
 	-- Vim
-	MidnightNexus.highlight(0, "vimCommand", { fg = "#BB9AF7", bold = true })
-	MidnightNexus.highlight(0, "vimVar", { fg = "#7DCFFF" })
-	MidnightNexus.highlight(0, "vimFunctionScope", { fg = "#7DCFFF", bold = true })
-	MidnightNexus.highlight(0, "vimVarScope", { fg = "#7DCFFF", bold = true })
-	MidnightNexus.highlight(0, "vimDefName", { fg = "#7AA2F7" })
-	MidnightNexus.highlight(0, "vim9UserFunc", { fg = "#7AA2F7" })
-	MidnightNexus.highlight(0, "vimFuncName", { fg = "#F5C2E7" })
-	MidnightNexus.highlight(0, "vimFunction", { fg = "#F5C2E7" })
-	MidnightNexus.highlight(0, "vimFuncParam", { fg = "#F5C2E7" })
-	MidnightNexus.highlight(0, "vimComment", { fg = "#3B4261", italic = true })
-	MidnightNexus.highlight(0, "vimLet", { fg = "#E0AF68" })
-	MidnightNexus.highlight(0, "vimFBVar", { fg = "#E0AF68" })
-	MidnightNexus.highlight(0, "vimHiGroup", { fg = "#E0AF68" })
-	MidnightNexus.highlight(0, "vimHiGuiFgBg", { fg = "#7AA2F7" })
-	MidnightNexus.highlight(0, "vimHiGui", { fg = "#7AA2F7" })
-	MidnightNexus.highlight(0, "vimHiKeyList", { fg = "#BB9AF7" })
-	MidnightNexus.highlight(0, "vimHiGuiRgb", { fg = "#9ECE6A" })
-	MidnightNexus.highlight(0, "vimHiAttrib", { fg = "#9ECE6A" })
-	MidnightNexus.highlight(0, "vimOptionVarName", { fg = "#9ECE6A" })
-	MidnightNexus.highlight(0, "vimOptionVar", { fg = "#9ECE6A", bold = true })
-	MidnightNexus.highlight(0, "vimHiCTerm", { fg = "#7AA2F7" })
-	MidnightNexus.highlight(0, "CursorIM", { fg = "#0F111A", bg = "#F5C2E7" })
-	MidnightNexus.highlight(0, "ToolbarLine", { bg = "#171B26" })
-	MidnightNexus.highlight(0, "ToolbarButton", { fg = "#C0CAF5", bg = "#3B4261", bold = true })
-	MidnightNexus.highlight(0, "StatusLineTerm", { fg = "#C0CAF5", bg = "#171B26" })
-	MidnightNexus.highlight(0, "StatusLineTermNC", { fg = "#3B4261", bg = "#0F111A" })
-	MidnightNexus.highlight(0, "SpellBad", { undercurl = true, sp = "#F7768E" })
-	MidnightNexus.highlight(0, "SpellCap", { undercurl = true, sp = "#E0AF68" })
-	MidnightNexus.highlight(0, "SpellRare", { undercurl = true, sp = "#7DCFFF" })
-	MidnightNexus.highlight(0, "SpellLocal", { undercurl = true, sp = "#9ECE6A" })
+	MidnightNexus.highlight(0, "vimCommand", { fg = MidnightNexus.colors.magenta, bold = true })
+	MidnightNexus.highlight(0, "vimVar", { fg = MidnightNexus.colors.cyan })
+	MidnightNexus.highlight(0, "vimFunctionScope", { fg = MidnightNexus.colors.cyan, bold = true })
+	MidnightNexus.highlight(0, "vimVarScope", { fg = MidnightNexus.colors.cyan, bold = true })
+	MidnightNexus.highlight(0, "vimDefName", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "vim9UserFunc", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "vimFuncName", { fg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "vimFunction", { fg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "vimFuncParam", { fg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "vimComment", { fg = MidnightNexus.colors.grey, italic = true })
+	MidnightNexus.highlight(0, "vimLet", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "vimFBVar", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "vimHiGroup", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "vimHiGuiFgBg", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "vimHiGui", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "vimHiKeyList", { fg = MidnightNexus.colors.magenta })
+	MidnightNexus.highlight(0, "vimHiGuiRgb", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "vimHiAttrib", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "vimOptionVarName", { fg = MidnightNexus.colors.green })
+	MidnightNexus.highlight(0, "vimOptionVar", { fg = MidnightNexus.colors.green, bold = true })
+	MidnightNexus.highlight(0, "vimHiCTerm", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "CursorIM", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.pink })
+	MidnightNexus.highlight(0, "ToolbarLine", { bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "ToolbarButton", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.grey, bold = true })
+	MidnightNexus.highlight(0, "StatusLineTerm", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg_alt })
+	MidnightNexus.highlight(0, "StatusLineTermNC", { fg = MidnightNexus.colors.grey, bg = MidnightNexus.colors.bg })
+	MidnightNexus.highlight(0, "SpellBad", { undercurl = true, sp = MidnightNexus.colors.red })
+	MidnightNexus.highlight(0, "SpellCap", { undercurl = true, sp = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "SpellRare", { undercurl = true, sp = MidnightNexus.colors.cyan })
+	MidnightNexus.highlight(0, "SpellLocal", { undercurl = true, sp = MidnightNexus.colors.green })
 
 	-- Misc
 	MidnightNexus.highlight(0, "WinBar", { fg = MidnightNexus.colors.fg, bg = MidnightNexus.colors.bg })
@@ -2099,17 +2103,29 @@ function MidnightNexus.color_scheme()
 	MidnightNexus.highlight(0, "TermCursor", { fg = MidnightNexus.colors.bg, bg = MidnightNexus.colors.green })
 
 	-- Netrw
-	MidnightNexus.highlight(0, "NetrwConnector", { fg = MidnightNexus.colors.blue })
+	MidnightNexus.highlight(0, "NetrwSize", { fg = MidnightNexus.colors.yellow })
+	MidnightNexus.highlight(0, "NetrwConnector", { fg = MidnightNexus.colors.blue, link = "Comment", default = true })
 	MidnightNexus.highlight(0, "netrwDir", { fg = MidnightNexus.colors.cyan, bold = true })
 	MidnightNexus.highlight(0, "netrwExe", { fg = MidnightNexus.colors.red })
 	MidnightNexus.highlight(0, "netrwSymLink", { fg = MidnightNexus.colors.magenta, italic = true })
 	MidnightNexus.highlight(0, "netrwClassify", { fg = MidnightNexus.colors.grey })
+	vim.api.nvim_exec_autocmds("ColorScheme", {
+		modeline = false
+	})
 end
-MidnightNexus.color_scheme()
+function MidnightNexus.setup()
+	vim.api.nvim_create_user_command("MidnightNexus", function()
+		MidnightNexus.color_scheme()
+	end, {})
+	MidnightNexus.color_scheme()
+end
 -- @#
+-- //
+MidnightNexus.setup()
+-- //
 
 
--- File skeletons
+-- file_skeletons.lua
 local Skeletons = {
 	ext_map = {
 		c = "c",
@@ -2377,47 +2393,50 @@ function Skeletons.insert_for_current_buf()
 		end
 	end
 end
+-- @#
+-- //
 vim.keymap.set("n", "<Leader> <Esc>", function() --KEYMAP: Insert file type spesific skeleton
 		Skeletons.insert_for_current_buf()
 end, Helpers.get_keymap_set_opts("Insert filetype skeleton"))
--- @#
+-- //
 
 
--- 42 header pattern
+-- ft_header.lua
 local Header42 = {
 	user = "hdyani",
 	mail_domain = "marvin@42.fr",
 	comments = {
-		c          = { left = "/*", right = "*/" },
-		cpp        = { left = "/*", right = "*/" },
-		objc       = { left = "/*", right = "*/" },
-		objcpp     = { left = "/*", right = "*/" },
-		java       = { left = "/*", right = "*/" },
+		c = { left = "/*", right = "*/" },
+		cpp = { left = "/*", right = "*/" },
+		objc = { left = "/*", right = "*/" },
+		objcpp = { left = "/*", right = "*/" },
+		java = { left = "/*", right = "*/" },
 		javascript = { left = "/*", right = "*/" },
 		typescript = { left = "/*", right = "*/" },
-		css        = { left = "/*", right = "*/" },
-		scss       = { left = "/*", right = "*/" },
-		rust       = { left = "/*", right = "*/" },
-		go         = { left = "/*", right = "*/" },
-		php        = { left = "/*", right = "*/" },
-		make       = { left = "#",  right = "#"  },
-		cmake      = { left = "#",  right = "#"  },
-		sh         = { left = "#",  right = "#"  },
-		bash       = { left = "#",  right = "#"  },
-		zsh        = { left = "#",  right = "#"  },
-		python     = { left = "#",  right = "#"  },
-		ruby       = { left = "#",  right = "#"  },
-		perl       = { left = "#",  right = "#"  },
-		yaml       = { left = "#",  right = "#"  },
-		toml       = { left = "#",  right = "#"  },
+		css = { left = "/*", right = "*/" },
+		scss = { left = "/*", right = "*/" },
+		rust = { left = "/*", right = "*/" },
+		go = { left = "/*", right = "*/" },
+		php = { left = "/*", right = "*/" },
+		make = { left = "#",  right = "#"  },
+		cmake = { left = "#",  right = "#"  },
+		sh = { left = "#",  right = "#"  },
+		bash = { left = "#",  right = "#"  },
+		zsh = { left = "#",  right = "#"  },
+		python = { left = "#",  right = "#"  },
+		ruby = { left = "#",  right = "#"  },
+		perl = { left = "#",  right = "#"  },
+		yaml = { left = "#",  right = "#"  },
+		toml = { left = "#",  right = "#"  },
 		dockerfile = { left = "#",  right = "#"  },
-		lua        = { left = "--", right = "--" },
-		sql        = { left = "--", right = "--" },
-		haskell    = { left = "--", right = "--" },
-		vim        = { left = '"',  right = '"'  },
-		tex        = { left = "%",  right = "%"  },
-		lisp       = { left = ";;", right = ";;" },
+		lua = { left = "--", right = "--" },
+		sql = { left = "--", right = "--" },
+		haskell = { left = "--", right = "--" },
+		vim = { left = '"',  right = '"'  },
+		tex = { left = "%",  right = "%"  },
+		lisp = { left = ";;", right = ";;" },
 	},
+	unpack = table.unpack or unpack,  ---@diagnostic disable-line: deprecated
 }
 function Header42.get_comment_delims(bufnr, file_name)
 	local ft = vim.bo[bufnr].filetype
@@ -2527,9 +2546,9 @@ function Header42.has_header(bufnr)
 	local mail_line = vim.fn.getbufline(bufnr, 6)
 	local created_line = vim.fn.getbufline(bufnr, 8)
 	local updated_line = vim.fn.getbufline(bufnr, 9)
-	local m = unpack(mail_line)
-	local c = unpack(created_line)
-	local u = unpack(updated_line)
+	local m = Header42.unpack(mail_line)
+	local c = Header42.unpack(created_line)
+	local u = Header42.unpack(updated_line)
 	return (m and m:find("By:", 1, true) ~= nil)
 		and (c and c:find("Created:", 1, true) ~= nil)
 		and (u and u:find("Updated:", 1, true) ~= nil)
@@ -2597,26 +2616,33 @@ function Header42.insert_or_update()
 	}
 	vim.api.nvim_buf_set_lines(bufnr, 0, 0, false, lines)
 end
-local header42_group = vim.api.nvim_create_augroup("Header42AutoUpdate", { clear = true })
-vim.api.nvim_create_autocmd("BufWritePre", {
-	group = header42_group,
-	pattern = "*",
-	callback = function(args)
-		Header42.update(args.buf, false)
-	end,
-})
+function Header42.setup()
+	local header42_group = vim.api.nvim_create_augroup("Header42AutoUpdate", { clear = true })
+	vim.api.nvim_create_autocmd("BufWritePre", {
+		group = header42_group,
+		pattern = "*",
+		callback = function(args)
+			Header42.update(args.buf, false)
+		end,
+	})
+end
+-- @#
+-- //
+Header42.setup()
 vim.keymap.set("n", "<Leader><Esc>", function() --KEYMAP: Insert 42 Header
 	Header42.insert_or_update()
 end, Helpers.get_keymap_set_opts("Insert 42 header"))
--- @#
+-- //
 
 
--- File Tree
+-- file_tree.lua
 local FileTree = {
 	cr_orig = nil,
 	x_orig = nil,
 	ns = vim.api.nvim_create_namespace("netrw_connectors"),
 	has_inline = vim.fn.has("nvim-0.10") == 1,
+	is_win = Helpers.is_windows_host(),
+	unpack = table.unpack or unpack,  ---@diagnostic disable-line: deprecated
 }
 
 local yanked_paths = {}
@@ -2634,7 +2660,7 @@ vim.g.netrw_hide = 1
 if not vim.g.netrw_list_hide or vim.g.netrw_list_hide == "" then
 	vim.g.netrw_list_hide = [[\%(^\|\s\)\.\S\+]]
 end
-vim.g.netrw_localrmdir = is_win and "rmdir /s /q" or "rm -rf"
+vim.g.netrw_localrmdir = FileTree.is_win and "rmdir /s /q" or "rm -rf"
 local function clean_target_path(raw_path)
 	if type(raw_path) ~= "string" or raw_path == "" then return nil end
 	local norm = Helpers.norm_path(raw_path)
@@ -2643,14 +2669,14 @@ local function clean_target_path(raw_path)
 end
 local function path_eq(a, b)
 	if not a or not b then return false end
-	if is_win then
+	if FileTree.is_win then
 		return a:lower() == b:lower()
 	end
 	return a == b
 end
 local function is_same_or_descendant(candidate, ancestor)
 	if not candidate or not ancestor then return false end
-	if is_win then
+	if FileTree.is_win then
 		candidate = candidate:lower()
 		ancestor = ancestor:lower()
 	end
@@ -2760,7 +2786,7 @@ end
 local function should_skip_watch_dir(dir_path)
 	local base = vim.fs.basename(dir_path)
 	if not base then return false end
-	local lower = is_win and base:lower() or base
+	local lower = FileTree.is_win and base:lower() or base
 	return lower == ".git" or lower == "node_modules" or lower == ".cache"
 end
 local function watch_directory(dir_path)
@@ -3030,7 +3056,7 @@ function FileTree.get_fullpath_under_cursor(target_lnum, resolve)
 		end
 		return d, rest
 	end
-	local lnum = target_lnum or select(1, unpack(vim.api.nvim_win_get_cursor(0)))
+	local lnum = target_lnum or select(1, FileTree.unpack(vim.api.nvim_win_get_cursor(0)))
 	local line_str = table.concat(vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false))
 	local cur_depth, name = depth_and_name(line_str)
 	local raw_path
@@ -3104,7 +3130,7 @@ local function format_shell_cmd(template, target_path)
 	return cmd
 end
 local function build_shell_argv(full_cmd)
-	if is_win then
+	if FileTree.is_win then
 		return { "cmd.exe", "/c", full_cmd }
 	end
 	return { "sh", "-c", full_cmd }
@@ -3346,7 +3372,7 @@ function FileTree.paste_under_cursor()
 		return
 	end
 	local dest_dir
-	local row = select(1, unpack(vim.api.nvim_win_get_cursor(0)))
+	local row = select(1, FileTree.unpack(vim.api.nvim_win_get_cursor(0)))
 	if row == 1 then
 		dest_dir = FileTree.get_root()
 	else
@@ -3435,7 +3461,7 @@ function FileTree.open_file_tree()
 		start_dir = Helpers.resolve_path(start_dir) or start_dir
 	end
 	clear_netrw_window_vars(vim.api.nvim_get_current_win())
-	vim.cmd.Lexplore(start_dir)
+	vim.cmd("Lexplore " .. vim.fn.fnameescape(start_dir or "."))
 	local opened_win = FileTree.is_tree_open()
 	if opened_win then
 		cleanup_spurious_empty_wins(opened_win)
@@ -3459,7 +3485,7 @@ function FileTree.open_under_cursor_split()
 		local right_buf = vim.api.nvim_win_get_buf(right_winid)
 		if vim.bo[right_buf].buftype == "" then
 			vim.api.nvim_set_current_win(right_winid)
-			local ok, err = pcall(vim.cmd.edit, full_path)
+			local ok, err = pcall(vim.cmd, "edit " .. vim.fn.fnameescape(full_path))
 			if not ok then
 				vim.notify("Cannot open file: " .. tostring(err), vim.log.levels.WARN)
 			end
@@ -3484,7 +3510,7 @@ function FileTree.open_under_cursor_only()
 		vim.notify("Cannot close other windows (unsaved changes).", vim.log.levels.WARN)
 		return
 	end
-	vim.cmd.edit(full_path)
+	vim.cmd("edit " .. vim.fn.fnameescape(full_path))
 end
 function FileTree.open_under_cursor_vsplit()
 	local full_path = clean_target_path(FileTree.get_fullpath_under_cursor())
@@ -3518,7 +3544,7 @@ function FileTree.create_entry()
 		return
 	end
 	local directory
-	local row = select(1, unpack(vim.api.nvim_win_get_cursor(0)))
+	local row = select(1, FileTree.unpack(vim.api.nvim_win_get_cursor(0)))
 	if row == 1 then
 		directory = FileTree.get_root()
 	else
@@ -3658,7 +3684,6 @@ function FileTree.netrw_operations_setup()
 					FileTree.x_orig = mapped
 				end
 			end
-			vim.api.nvim_set_hl(0, "Question", { fg = "#BB9AF7", bold = true })
 			vim.opt_local.colorcolumn = "0"
 			vim.opt_local.statusline = "%!v:lua.StatusLineRender(2)"
 			sync_watchers(ev.buf)
@@ -3758,8 +3783,6 @@ local function read_netrw_var(buf, key)
 	return nil
 end
 local function set_netrw_hl()
-	vim.api.nvim_set_hl(0, "NetrwSize", { fg = "#E0AF68" })
-	vim.api.nvim_set_hl(0, "NetrwConnector", { link = "Comment", default = true })
 end
 local function parse_netrw_line(line, depth_str)
 	local depth = 0
@@ -3909,7 +3932,7 @@ function FileTree.render(buf)
 		if show_meta and not is_netrw_banner(line) and name ~= "" and name ~= "." and name ~= ".." then
 			local full_path = nil
 			if d > 0 then
-				full_path = Helpers.join_path(base_dir, unpack(dir_stack, 1, d))
+				full_path = Helpers.join_path(base_dir, FileTree.unpack(dir_stack, 1, d))
 			elseif is_tree then
 				full_path = Helpers.norm_path(base_dir)
 			else
@@ -3971,16 +3994,17 @@ function FileTree.setup()
 	FileTree.netrw_operations_setup()
 	FileTree.netrw_syntax_setup()
 end
+-- @#
+-- //
 FileTree.setup()
 FileTree.debug = true
 vim.keymap.set("n", "<Leader>ft", function() --KEYMAP: Open file tree
 	FileTree.open_file_tree()
 end, Helpers.get_keymap_set_opts("Open file tree"))
--- @#
+-- //
 
 
--- Terminal
-local is_list = vim.islist or vim.tbl_islist
+-- terminal.lua
 local Terminal = {
 	defaults = {
 		width = 0.8,
@@ -4010,6 +4034,7 @@ local Terminal = {
 	_deferred_ops = {},
 	_active_toggle_keymap = nil,
 }
+local is_list = vim.islist or vim.tbl_islist
 function Terminal.sanitize_title(title)
 	local raw = (title ~= nil and title ~= "") and tostring(title) or tostring(Terminal.config.title or "Floating Terminal")
 	return (raw:gsub("[%z\1-\31\127]+", " "))
@@ -4742,6 +4767,8 @@ function Terminal.setup(opts)
 	end
 	Terminal.reposition_open_windows()
 end
+-- @#
+-- //
 Terminal.setup()
 vim.keymap.set("n", "<Leader>man", function() --KEYMAP: Open terminal with manpage for word under cursor
 	local cword = vim.fn.expand('<cword>')
@@ -4778,10 +4805,10 @@ vim.keymap.set("n", "<Leader>help", function() --KEYMAP: Open terminal with pydo
 		end
 	})
 end, Helpers.get_keymap_set_opts("Open terminal with pydocs for word under cursor", { noremap = true }))
--- @#
+-- //
 
 
--- Tags
+-- ctags.lua
 local Ctags = {
 	hooks = { fetch = nil, allow_loopback_http = false },
 }
@@ -5305,12 +5332,16 @@ function Ctags.setup()
 		Ctags.pytags()
 	end, {})
 end
-Ctags.setup()
 -- @#
+-- //
+Ctags.setup()
+-- //
 
 
--- Syntax Highlighting
-local SyntaxHighlight = {}
+-- syntax_highlighting.lua
+local SyntaxHighlight = {
+	os_name = Helpers.SYS.os,
+}
 
 local function is_regular_file(path)
 	return Helpers.is_regular_file(path)
@@ -5768,16 +5799,21 @@ local cached_md_inline_query = nil
 local function apply_markdown_highlights()
 	local highlight = vim.api.nvim_set_hl
 	local colors = {
-		red = "#F7768E",
-		green = "#9ECE6A",
-		yellow = "#E0AF68",
-		blue = "#7AA2F7",
-		magenta = "#BB9AF7",
-		cyan = "#7DCFFF",
-		orange = "#FFB86C",
-		grey = "#3B4261",
-		bg_alt = "#171B26",
-		pink = "#F5C2E7",
+		bg = Helpers.get_hl("Normal", "bg", "#0F111A"),
+		bg_alt = Helpers.get_hl("CursorLine", "bg", "#171B26"),
+		bg_dark = Helpers.get_hl("NormalFloat", "bg", "#0A0C14"),
+		fg = Helpers.get_hl("Normal", "fg", "#C0CAF5"),
+		fg_dark = Helpers.get_hl("Comment", "fg", "#A9B1D6"),
+		grey = Helpers.get_hl("LineNr", "fg", "#3B4261"),
+		red = Helpers.get_hl("Error", "fg", "#F7768E"),
+		green = Helpers.get_hl("String", "fg", "#9ECE6A"),
+		yellow = Helpers.get_hl("DiagnosticWarn", "fg", "#E0AF68"),
+		blue = Helpers.get_hl("Function", "fg", "#7AA2F7"),
+		magenta = Helpers.get_hl("Keyword", "fg", "#BB9AF7"),
+		cyan = Helpers.get_hl("Special", "fg", "#7DCFFF"),
+		orange = Helpers.get_hl("Constant", "fg", "#FFB86C"),
+		pink = Helpers.get_hl("@property", "fg", "#F5C2E7"),
+		selection = Helpers.get_hl("Visual", "bg", "#2A3A5A"),
 	}
 	highlight(0, "@markup.heading.1", { fg = colors.red, bold = true })
 	highlight(0, "@markup.heading.2", { fg = colors.magenta, bold = true })
@@ -5906,8 +5942,7 @@ local function setup_compiled_language(group_name, lang, display_name, query_str
 		pattern = lang,
 		callback = function()
 			vim.opt_local.expandtab = true
-			local os_name = Helpers.get_os()
-			local parser = Helpers.join_path(Helpers.get_bin_dir(), lang .. parser_ext_for_os(os_name))
+			local parser = Helpers.join_path(Helpers.get_bin_dir(), lang .. parser_ext_for_os(SyntaxHighlight.os_name))
 			pcall(vim.treesitter.query.set, lang, "highlights", query_string)
 			local function attach_all_buffers()
 				local ok_add, add_err = SyntaxHighlight.ts_add(lang, { path = parser })
@@ -5962,8 +5997,7 @@ local function setup_markdown_syntax()
 			pcall(vim.treesitter.query.set, "markdown", "highlights", MARKDOWN_HIGHLIGHT_QUERY)
 			pcall(vim.treesitter.query.set, "markdown", "injections", MARKDOWN_INJECTION_QUERY)
 			pcall(vim.treesitter.query.set, "markdown_inline", "highlights", MARKDOWN_INLINE_HIGHLIGHT_QUERY)
-			local os_name = Helpers.get_os()
-			local ext = parser_ext_for_os(os_name)
+			local ext = parser_ext_for_os(SyntaxHighlight.os_name)
 			local bin_dir = Helpers.get_bin_dir()
 			local md_parser = Helpers.join_path(bin_dir, "markdown" .. ext)
 			local mdi_parser = Helpers.join_path(bin_dir, "markdown_inline" .. ext)
@@ -6052,11 +6086,13 @@ function SyntaxHighlight.setup()
 	setup_compiled_language("RSSyntax", "rust", "Rust", RUST_HIGHLIGHT_QUERY)
 	setup_markdown_syntax()
 end
-SyntaxHighlight.setup()
 -- @#
+-- //
+SyntaxHighlight.setup()
+-- //
 
 
--- Auto-pairs
+-- auto_pairs.lua
 local AutoPairs = {}
 
 function AutoPairs.setup()
@@ -6097,17 +6133,20 @@ function AutoPairs.setup()
 		end
 	})
 end
-AutoPairs.setup()
 -- @#
+-- //
+AutoPairs.setup()
+-- //
 
 
--- LSP
+-- lsp.lua
 local Lsp = {
 	GITHUB_API = Helpers.GITHUB_API,
 	GITHUB_DL = Helpers.GITHUB_DL,
 	NODE_VERSION = "v22.14.0",
 	NODE_DIST = "https://nodejs.org/dist",
 	hooks = { fetch = nil, allow_loopback_http = false, dump_dir = nil },
+	unpack = table.unpack or unpack,  ---@diagnostic disable-line: deprecated
 }
 
 local function dl_opts(extra)
@@ -6120,7 +6159,7 @@ local function dump_install_plan(server_name, lines)
 	if not Helpers.mkdir_p(dump_dir) then
 		return
 	end
-	local current_date = Helpers.replace_char(tostring(os.date("%Y-%m-%d_%H-%Lsp-%S")), " :", "_", "g")
+	local current_date = Helpers.replace_char(tostring(os.date("%Y-%m-%d_%H-%M-%S")), " :", "_", "g")
 	local dump_path = Helpers.join_path(dump_dir, server_name .. "InstallPlan_" .. current_date .. ".txt")
 	local content = "Cross-platform install plan for server '" .. server_name .. "':\n\t"
 		.. table.concat(lines, "\n\t") .. "\n"
@@ -6246,7 +6285,7 @@ local function install_from_github_release(spec, bin_dir, p, done)
 		local archive_path = Helpers.join_path(stage_dir, asset.name)
 		local extract_dir = Helpers.join_path(stage_dir, "out")
 		local dist_dir = Helpers.join_path(bin_dir, spec.dist_name)
-		local final_bin = Helpers.join_path(dist_dir, unpack(spec.rel_bin))
+		local final_bin = Helpers.join_path(dist_dir, Lsp.unpack(spec.rel_bin))
 		local function fail(msg)
 			Helpers.rm_rf(stage_dir)
 			done(false, msg)
@@ -6729,6 +6768,8 @@ function Lsp.setup()
 		end,
 	})
 end
+-- @#
+-- //
 Lsp.setup()
 vim.keymap.set("i", "<C-n>", function()
 	if vim.fn.pumvisible() == 1 then
@@ -6746,11 +6787,13 @@ end, Helpers.get_keymap_set_opts("Previous completion", { expr = true }))
 vim.keymap.set("i", "<CR>", function()
 	return vim.fn.pumvisible() == 1 and "<C-y>" or "<CR>"
 end, Helpers.get_keymap_set_opts("Aplly completion", { expr = true }))
--- @#
+-- //
 
 
--- Status line theming
-local StatusLine = {}
+-- status_line.lua
+local StatusLine = {
+	highlight = vim.api.nvim_set_hl
+}
 
 function StatusLine.status_line_render(flag)
 	local sort_modes = {
@@ -6825,27 +6868,38 @@ function StatusLine.status_line_render(flag)
 end
 function StatusLine.setup()
 	local function setup_colors()
-		local colors = { bg = "#0F111A", bg_alt = "#171B26", bg_dark = "#0A0C14",
-			fg = "#C0CAF5", fg_dark = "#A9B1D6", grey = "#3B4261", red = "#F7768E",
-			green = "#9ECE6A", yellow = "#E0AF68", blue = "#7AA2F7", magenta = "#BB9AF7",
-			cyan = "#7DCFFF", orange = "#FFB86C", pink = "#F5C2E7", selection = "#2A3A5A",
+		local colors = {
+			bg = Helpers.get_hl("Normal", "bg", "#0F111A"),
+			bg_alt = Helpers.get_hl("CursorLine", "bg", "#171B26"),
+			bg_dark = Helpers.get_hl("NormalFloat", "bg", "#0A0C14"),
+			fg = Helpers.get_hl("Normal", "fg", "#C0CAF5"),
+			fg_dark = Helpers.get_hl("Comment", "fg", "#A9B1D6"),
+			grey = Helpers.get_hl("LineNr", "fg", "#3B4261"),
+			red = Helpers.get_hl("Error", "fg", "#F7768E"),
+			green = Helpers.get_hl("String", "fg", "#9ECE6A"),
+			yellow = Helpers.get_hl("DiagnosticWarn", "fg", "#E0AF68"),
+			blue = Helpers.get_hl("Function", "fg", "#7AA2F7"),
+			magenta = Helpers.get_hl("Keyword", "fg", "#BB9AF7"),
+			cyan = Helpers.get_hl("Special", "fg", "#7DCFFF"),
+			orange = Helpers.get_hl("Constant", "fg", "#FFB86C"),
+			pink = Helpers.get_hl("@property", "fg", "#F5C2E7"),
+			selection = Helpers.get_hl("Visual", "bg", "#2A3A5A"),
 		}
-		local hl = vim.api.nvim_set_hl
-		hl(0, "MyStlNormal", { bg = colors.cyan, fg = colors.bg, bold = true })
-		hl(0, "MyStlInsert", { bg = colors.yellow, fg = colors.bg, italic = true, bold = true })
-		hl(0, "MyStlVisual", { bg = colors.pink, fg = colors.bg, italic = true })
-		hl(0, "MyStlCommand", { bg = colors.red, fg = colors.bg, bold = true })
-		hl(0, "MyStlReplace", { bg = colors.magenta, fg = colors.bg, bold = true })
-		hl(0, "MyStlICompletion", { bg = colors.green, fg = colors.bg, bold = true })
-		hl(0, "MyStlTerminal", { bg = colors.fg_dark, fg = colors.bg, bold = true, italic = true })
-		hl(0, "MyStlFileType", { bg = colors.pink, fg = colors.bg, bold = true, italic = true })
-		hl(0, "MyStlFileLines", { bg = colors.bg_alt, fg = colors.red, bold = true, italic = true })
-		hl(0, "MyNetrwSort", { bg = colors.pink, fg = colors.bg, bold = true })
+		StatusLine.highlight(0, "MyStlNormal", { bg = colors.cyan, fg = colors.bg, bold = true })
+		StatusLine.highlight(0, "MyStlInsert", { bg = colors.yellow, fg = colors.bg, italic = true, bold = true })
+		StatusLine.highlight(0, "MyStlVisual", { bg = colors.pink, fg = colors.bg, italic = true })
+		StatusLine.highlight(0, "MyStlCommand", { bg = colors.red, fg = colors.bg, bold = true })
+		StatusLine.highlight(0, "MyStlReplace", { bg = colors.magenta, fg = colors.bg, bold = true })
+		StatusLine.highlight(0, "MyStlICompletion", { bg = colors.green, fg = colors.bg, bold = true })
+		StatusLine.highlight(0, "MyStlTerminal", { bg = colors.fg_dark, fg = colors.bg, bold = true, italic = true })
+		StatusLine.highlight(0, "MyStlFileType", { bg = colors.pink, fg = colors.bg, bold = true, italic = true })
+		StatusLine.highlight(0, "MyStlFileLines", { bg = colors.bg_alt, fg = colors.red, bold = true, italic = true })
+		StatusLine.highlight(0, "MyNetrwSort", { bg = colors.pink, fg = colors.bg, bold = true })
 		vim.o.laststatus = 2
 		vim.g.c_syntax_for_h = 1
 	end
 	local status_line_augroup = vim.api.nvim_create_augroup("StatusLine", { clear = true })
-	vim.api.nvim_create_autocmd({"BufEnter"}, {
+	vim.api.nvim_create_autocmd({"BufEnter", "ColorScheme"}, {
 		group = status_line_augroup,
 		pattern = "*",
 		callback = function()
@@ -6860,11 +6914,13 @@ function StatusLine.setup()
 		end
 	})
 end
-StatusLine.setup()
 -- @#
+-- //
+StatusLine.setup()
+-- //
 
 
--- File preview
+-- file_preview.lua
 local FilePreview = {
 	PREVIEW_ON = false,
 	PREVIEW_WIN = nil
@@ -6909,6 +6965,9 @@ function FilePreview.preview()
 	local filetype = vim.bo[cbuf].filetype
 	if vim.api.nvim_win_is_valid(cwin) then
 		local filename = FileTree.get_fullpath_under_cursor()
+		if Helpers.is_dir(filename) then
+			return
+		end
 		if filename ~= nil and string.sub(filename, -1) ~= '/' and vim.fn.filereadable(filename) and filetype == "netrw" then
 			local buf = vim.api.nvim_create_buf(false, true)
 			local file_type = vim.filetype.match({ filename = filename })
@@ -6921,7 +6980,9 @@ function FilePreview.preview()
 	end
 end
 function FilePreview.setup()
+	local file_preview_augroup = vim.api.nvim_create_augroup("FilePreview", { clear = true })
 	vim.api.nvim_create_autocmd("CursorMoved", {
+		group = file_preview_augroup,
 		pattern = "*",
 		callback = function()
 			if FilePreview.PREVIEW_ON then
@@ -6929,7 +6990,24 @@ function FilePreview.setup()
 			end
 		end
 	})
+	vim.api.nvim_create_autocmd("BufEnter", {
+		group = file_preview_augroup,
+		pattern = "*",
+		callback = function ()
+			local file_type = vim.bo.filetype
+			if file_type ~= "netrw" then
+				if FilePreview.PREVIEW_ON then
+					vim.api.nvim_win_close(FilePreview.PREVIEW_WIN, true)
+					FilePreview.PREVIEW_WIN = nil
+					FilePreview.PREVIEW_ON = false
+				end
+			end
+		end
+	})
 end
+-- @#
+-- //
+FilePreview.setup()
 vim.keymap.set("n", "<Leader>pr", function()
 	FilePreview.PREVIEW_ON = not FilePreview.PREVIEW_ON
 	if FilePreview.PREVIEW_ON then
@@ -6940,10 +7018,10 @@ vim.keymap.set("n", "<Leader>pr", function()
 		FilePreview.PREVIEW_WIN = nil
 	end
 end, Helpers.get_keymap_set_opts("Toggle file preview of file under cursor"))
--- @#
+-- //
 
 
--- Markdown LOAD_IMAGE → (only kitty-backend) unicode placeholders
+-- md_image_loading.lua
 local MdImageLoading = {}
 
 local IMAGEMAGICK_REPOS = {
@@ -7123,7 +7201,7 @@ local function ensure_imagemagick(bin_dir)
 	end
 	if plat.is_mac and vim.fn.executable("brew") == 1 then
 		Helpers.with_job_progress("[Bootstrap] ImageMagick (brew)", function(done)
-			local ok_sp, sp_err = pcall(vim.system, { "brew", "install", "imagemagick" }, {
+			local ok_sp, sp_err = pcall(vim.system, { "brew", "install", "imagemagick" }, { ---@diagnostic disable-line: unused-local
 				text = true,
 				timeout = 300000,
 			}, vim.schedule_wrap(function(res)
@@ -7348,7 +7426,7 @@ function MdImageLoading.setup()
 					next_id = next_id + 1
 					image_ids[target_path] = id
 				end
-				local hl = ensure_hl(id)
+				local hl_name = ensure_hl(id)
 				local w, h = get_image_dimensions(target_path)
 				local cols, rows
 				if w and h and w > 0 and h > 0 then
@@ -7375,7 +7453,7 @@ function MdImageLoading.setup()
 						for c = 0, cols - 1 do
 							cells[#cells + 1] = PH .. row_d .. diacritic(c)
 						end
-						virt[#virt + 1] = { { table.concat(cells), hl } }
+						virt[#virt + 1] = { { table.concat(cells), hl_name } }
 					end
 					vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { end_col = #line, conceal = "" })
 					local draw_above = (i >= total_lines)
@@ -7399,11 +7477,14 @@ function MdImageLoading.setup()
 		}
 	)
 end
-MdImageLoading.setup()
 -- @#
+-- //
+MdImageLoading.setup()
+-- //
 
 
--- Cursor animating (W.I.P)
+-- (W.I.P)
+-- cursor_animate.lua
 local CursorAnimate = {
 	OLDCURPOS = nil,
 	NEWCURPOS = nil,
@@ -7500,18 +7581,23 @@ function CursorAnimate.setup()
 		end
 	})
 end
--- CursorAnimate.setup()
 -- @#
+-- //
+-- CursorAnimate.setup()
+-- //
 
--- Search highlight
+
+-- //
+-- Toggle search highlight
 vim.opt.hlsearch = false
 local function toggle_hlsearch()
 	vim.opt.hlsearch = not vim.opt.hlsearch:get()  ---@diagnostic disable-line: undefined-field
 end
 vim.keymap.set("n", "<Leader>h", toggle_hlsearch, Helpers.get_keymap_set_opts("Toggle search highlight"))
--- @#
+-- //
 
 
+-- //
 -- Keymaps
 vim.keymap.set("n", "<C-l>", "<C-w>l", Helpers.get_keymap_set_opts("Move to right window"))
 vim.keymap.set("n", "<C-h>", "<C-w>h", Helpers.get_keymap_set_opts("Move to left window"))
@@ -7562,4 +7648,4 @@ vim.keymap.set("n", "<Leader>[", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>", Helpe
 vim.keymap.set("x", "<leader>[", visual_wrap("[", "]"), Helpers.get_keymap_set_opts("Wrap visual selection in square brackets", { expr = true }))
 vim.keymap.set("n", "<Leader>]", ":s/\\<<C-r><C-w>\\>/[<C-r><C-w>]/ <CR>", Helpers.get_keymap_set_opts("Wrap word under cursor in square brackets"))
 vim.keymap.set("x", "<leader>]", visual_wrap("[", "]"), Helpers.get_keymap_set_opts("Wrap visual selection in square brackets", { expr = true }))
--- @#
+-- //
