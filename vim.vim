@@ -779,24 +779,36 @@ enddef
 
 
 # Clipboard
-def g:Copy_selected_text_to_clipboard()
-	var clipboard = ""
-	if !empty($WAYLAND_DISPLAY)
-		clipboard = "wl-copy"
-	elseif !empty($DISPLAY)
-		clipboard = "xclip -selection clipboard"
-	else
-		echoerr "Can't tell what clipboard your system is using"
-		return
+var clipboard_cmd = ""
+def GetClipboardCmd(): string
+	if !empty(clipboard_cmd)
+		return clipboard_cmd
 	endif
-	if executable(split(clipboard)[0]) == 0
-		echoerr "Missing tool: " .. clipboard
-		return
+	if !empty($WAYLAND_DISPLAY) && executable("wl-copy")
+		clipboard_cmd = "wl-copy < "
+	elseif !empty($DISPLAY) && executable("xclip")
+		clipboard_cmd = "xclip -selection clipboard < "
 	endif
-	execute "normal! gv\"vy"
-	var lines = getreg("v", 1, 1)
-	system(clipboard, lines)
+	return clipboard_cmd
 enddef
+def g:Copy_selected_text_to_clipboard()
+	var cmd = GetClipboardCmd()
+	if empty(cmd)
+		echoerr "No supported clipboard tool found (wl-copy or xclip)"
+		return
+	endif
+	var saved_reg = getreginfo("v")
+	var tmp = tempname()
+	try
+		execute "normal! gv\"vy"
+		writefile(getreg("v", 1, 1), tmp)
+		system(cmd .. shellescape(tmp))
+	finally
+		delete(tmp)
+		setreg("v", saved_reg)
+	endtry
+enddef
+
 
 # Comment toggling
 def g:ToggleCommentBlock(open_tag: string, close_tag: string, firstline: number, lastline: number)
@@ -1033,7 +1045,7 @@ nnoremap <silent> <Leader>man :call Popup_terminal("man " .. expand('<cword>'))<
 nnoremap <silent> <Leader>help :call Popup_terminal("python3 -c help(" .. expand('<cword>') .. ")")<CR>
 tnoremap <silent> <Leader><Esc> <C-\><C-n>:q!<CR>
 tnoremap <silent> <Esc> <C-\><C-n>
-vnoremap <silent> <Leader>y :call Copy_selected_text_to_clipboard()<CR>
+vnoremap <silent> <Leader>y <Cmd>call Copy_selected_text_to_clipboard()<CR>
 nnoremap <silent> <Leader><Esc> :call Forty_Two_pattern()<CR>
 nnoremap <silent> <CR> za
 nnoremap <silent> gcc :call g:ToggleComment()<CR>
